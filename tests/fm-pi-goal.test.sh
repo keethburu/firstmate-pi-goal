@@ -1077,6 +1077,38 @@ test_input_validation_and_state_invariants() {
   kill "$foreign_pid" 2>/dev/null || true
   wait "$foreign_pid" 2>/dev/null || true
 
+  # edit lowering a budget below current usage persists reconciled budget-limited state immediately.
+  local home_ed ed_out
+  home_ed=$(make_home "home-edit-persist")
+  run_goal "$home_ed" create ed-budget \
+    --outcome "Persist reconciled edit state" \
+    --criterion "c1|Ok|false" \
+    --max-cost 1.00 >/dev/null
+  run_goal "$home_ed" record-cost ed-budget --cost-usd 0.50 --source pi-session-usage >/dev/null
+  ed_out=$(run_goal "$home_ed" edit ed-budget --max-cost 0.25 --json)
+  assert_equals "0" "$?" "edit lowering --max-cost below current spend exits 0"
+  assert_equals "budget-limited" "$(printf '%s' "$ed_out" | jq -r '.reconciled.status')" "edit reports budget-limited"
+  assert_equals "budget-limited" "$(jq -r '.status' "$home_ed/state/goals/ed-budget.json")" "edit persists budget-limited status to disk"
+  assert_equals "null" "$(jq -r '.counters.active_since' "$home_ed/state/goals/ed-budget.json")" "edit persists frozen active_since=null to disk"
+  out=$(run_goal "$home_ed" claim-dispatch ed-budget step-1 --task t-1 2>&1)
+  assert_equals "2" "$?" "claim-dispatch immediately refuses goal after edit lowers budget below spend"
+
+  # list and digest cleanly skip malformed or empty .json files without subshell continue errors.
+  printf '{broken-json' > "$home_ed/state/goals/corrupt.json"
+  : > "$home_ed/state/goals/empty.json"
+  local list_out list_err digest_out digest_err
+  list_err=$(mktemp "$TMP_ROOT/list-err.XXXXXX")
+  list_out=$(run_goal "$home_ed" list --active --json 2>"$list_err")
+  assert_equals "0" "$?" "list --active --json succeeds despite malformed and empty json files"
+  assert_equals "" "$(cat "$list_err")" "list emits no stderr errors when skipping bad json files"
+  assert_equals "1" "$(printf '%s' "$list_out" | jq '.goals | length')" "list returns the valid goal"
+
+  digest_err=$(mktemp "$TMP_ROOT/digest-err.XXXXXX")
+  digest_out=$(run_goal "$home_ed" digest 2>"$digest_err")
+  assert_equals "0" "$?" "digest succeeds despite malformed and empty json files"
+  assert_equals "" "$(cat "$digest_err")" "digest emits no stderr errors when skipping bad json files"
+  assert_contains "$digest_out" "ed-budget [budget-limited]" "digest outputs the valid goal"
+
   pass "Input validation, state transition guards, unlocked verify, and multi-goal ownership"
 }
 

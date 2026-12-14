@@ -1268,7 +1268,7 @@ cmd_edit() {
   write_goal_atomic "$gfile" "$goal_json"
 
   local rec
-  rec=$(reconcile_goal_core "$gfile" 0 "" 0) || exit $?
+  rec=$(reconcile_goal_core "$gfile" 0 "" 1) || exit $?
   if [ "$json_out" -eq 1 ]; then
     printf '%s\n' "$rec"
   else
@@ -2455,7 +2455,7 @@ cmd_list() {
   local results="[]" gfile st rec
   for gfile in "$GOALS_DIR"/*.json; do
     [ -f "$gfile" ] || continue
-    st=$(jq -r '.status' "$gfile" 2>/dev/null || continue)
+    st=$(jq -er 'select(type == "object") | .status | select(type == "string" and length > 0)' "$gfile" 2>/dev/null) || continue
     if [ "$active_only" -eq 1 ]; then
       case "$st" in completed|cancelled) continue ;; esac
     fi
@@ -2484,7 +2484,7 @@ cmd_digest() {
   [ -d "$GOALS_DIR" ] || return 0
   for gfile in "$GOALS_DIR"/*.json; do
     [ -f "$gfile" ] || continue
-    st=$(jq -r '.status' "$gfile" 2>/dev/null || continue)
+    st=$(jq -er 'select(type == "object") | .status | select(type == "string" and length > 0)' "$gfile" 2>/dev/null) || continue
     case "$st" in completed|cancelled) continue ;; esac
     found=1
     rec=$(reconcile_goal_core "$gfile" 0 "" 0) || exit $?

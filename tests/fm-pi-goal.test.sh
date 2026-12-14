@@ -915,6 +915,413 @@ EOF
   pass "FM_TASK_ID worker exemption and installed FirstMate home compatibility"
 }
 
+test_input_validation_and_state_invariants() {
+  local home before_json after_json rc out foreign_pid
+
+  home=$(make_home "home-invariants")
+  run_goal "$home" create inv-goal \
+    --title "Invariant goal" \
+    --outcome "Original outcome" \
+    --criterion "c1|First check|true" \
+    --task "t-inv" >/dev/null
+
+  # Invalid --criterion on create does not create a corrupt goal file.
+  out=$(run_goal "$home" create bad-goal --outcome "Bad" --criterion "BAD" 2>&1)
+  rc=$?
+  assert_equals "2" "$rc" "create with invalid criterion exits 2"
+  assert_equals "false" "$([ -e "$home/state/goals/bad-goal.json" ] && echo true || echo false)" "failed create leaves no goal file"
+
+  # Invalid inputs on edit exit 2 and leave existing goal JSON intact.
+  before_json=$(cat "$home/state/goals/inv-goal.json")
+  out=$(run_goal "$home" edit inv-goal --add-criterion "BAD" 2>&1)
+  rc=$?
+  assert_equals "2" "$rc" "edit with invalid --add-criterion exits 2"
+  assert_equals "$before_json" "$(cat "$home/state/goals/inv-goal.json")" "failed edit --add-criterion preserves goal JSON"
+
+  out=$(run_goal "$home" edit inv-goal --max-iterations 05 2>&1)
+  rc=$?
+  assert_equals "2" "$rc" "leading-zero --max-iterations exits 2"
+  assert_equals "$before_json" "$(cat "$home/state/goals/inv-goal.json")" "leading-zero --max-iterations preserves goal JSON"
+
+  out=$(run_goal "$home" edit inv-goal --max-duration 00 2>&1)
+  rc=$?
+  assert_equals "2" "$rc" "leading-zero --max-duration exits 2"
+
+  out=$(run_goal "$home" edit inv-goal --max-cost 05.5 2>&1)
+  rc=$?
+  assert_equals "2" "$rc" "leading-zero --max-cost exits 2"
+
+  out=$(run_goal "$home" edit inv-goal --outcome "" 2>&1)
+  rc=$?
+  assert_equals "2" "$rc" "empty --outcome on edit exits 2"
+  assert_equals "Original outcome" "$(jq -r '.outcome' "$home/state/goals/inv-goal.json")" "empty --outcome does not wipe outcome"
+
+  out=$(run_goal "$home" edit inv-goal --title 2>&1)
+  rc=$?
+  assert_equals "2" "$rc" "missing value for --title exits 2"
+
+  # Updating a passed criterion clears stale status/evidence and re-gates completion.
+  run_goal "$home" verify inv-goal >/dev/null
+  assert_equals "passed" "$(jq -r '.criteria[0].status' "$home/state/goals/inv-goal.json")" "criterion verified as passed"
+  run_goal "$home" edit inv-goal --update-criterion "c1|Updated requirement|true" >/dev/null
+  assert_equals "pending" "$(jq -r '.criteria[0].status' "$home/state/goals/inv-goal.json")" "updating criterion resets status to pending"
+  assert_equals "" "$(jq -r '.criteria[0].evidence' "$home/state/goals/inv-goal.json")" "updating criterion clears stale evidence"
+  out=$(run_goal "$home" complete inv-goal 2>&1)
+  rc=$?
+  assert_equals "2" "$rc" "complete refused after criterion updated without re-verification"
+
+  # verify --criterion rejects nonexistent criterion IDs with exit 2.
+  out=$(run_goal "$home" verify inv-goal --criterion does-not-exist 2>&1)
+  rc=$?
+  assert_equals "2" "$rc" "verify rejects missing criterion id with exit 2"
+
+  # verify releases the goals lock while running external check commands.
+  run_goal "$home" edit inv-goal --add-criterion "c2|Concurrent CLI check|FM_HOME='$home' FM_STATE_OVERRIDE='$home/state' FM_DATA_OVERRIDE='$home/data' FM_GOAL_SKIP_CREW_STATE=1 bash '$GOAL_SH' record-progress inv-goal --summary 'from-verify-check'" >/dev/null
+  out=$(run_goal "$home" verify inv-goal --criterion c2 --json)
+  rc=$?
+  assert_equals "0" "$rc" "verify runs concurrent mutating CLI inside check without lock deadlock"
+  assert_equals "passed" "$(printf '%s' "$out" | jq -r '.goal.criteria[] | select(.id == "c2") | .status')" "concurrent check criterion passed"
+  assert_equals "1" "$(printf '%s' "$out" | jq -r '.goal.verified_progress | length')" "concurrent record-progress preserved after verify merge"
+
+  # resume on already-active goal accumulates elapsed_active_secs instead of erasing it.
+  jq '.counters.active_since = (.counters.active_since - 25)' "$home/state/goals/inv-goal.json" > "$home/state/goals/inv-goal.tmp"
+  mv "$home/state/goals/inv-goal.tmp" "$home/state/goals/inv-goal.json"
+  out=$(run_goal "$home" resume inv-goal --json)
+  rc=$?
+  assert_equals "0" "$rc" "resume on active goal exits 0"
+  assert_equals "true" "$(printf '%s' "$out" | jq -r '.goal.counters.elapsed_active_secs >= 25')" "resume preserves accumulated active duration"
+
+  # claim-dispatch refuses duplicate task claim before .meta exists (exit 3) and refuses blocked goals (exit 2).
+  run_goal "$home" claim-dispatch inv-goal step-1 --task t-inv >/dev/null
+  out=$(run_goal "$home" claim-dispatch inv-goal step-1b --task t-inv 2>&1)
+  rc=$?
+  assert_equals "3" "$rc" "duplicate task claim under second step key exits 3 before .meta exists"
+  assert_contains "$out" "already claimed" "duplicate task claim reports existing step"
+
+  run_goal "$home" block inv-goal --reason "waiting on decision" >/dev/null
+  out=$(run_goal "$home" claim-dispatch inv-goal step-2 --task t-inv2 2>&1)
+  rc=$?
+  assert_equals "2" "$rc" "claim-dispatch refuses blocked goal with exit 2"
+
+  # Linked task that logged blocked and later logged done reconciles as done, not blocked.
+  printf 'blocked [at=100]: needed secret\ndone [at=120]: finished cleanly\n' > "$home/state/t-inv.status"
+  out=$(run_goal "$home" resume inv-goal --json)
+  assert_equals "done" "$(printf '%s' "$out" | jq -r '.reconciled.tasks[] | select(.task_id == "t-inv") | .live_state')" "done status supersedes prior blocked status"
+
+  # Terminal-state guards: completed and cancelled goals cannot be mutated by block/cancel/complete.
+  run_goal "$home" verify inv-goal --criterion c1 >/dev/null
+  run_goal "$home" complete inv-goal >/dev/null
+  out=$(run_goal "$home" block inv-goal --reason "nope" 2>&1)
+  assert_equals "2" "$?" "block refuses completed goal with exit 2"
+  out=$(run_goal "$home" cancel inv-goal --reason "nope" 2>&1)
+  assert_equals "2" "$?" "cancel refuses completed goal with exit 2"
+  out=$(run_goal "$home" complete inv-goal 2>&1)
+  assert_equals "2" "$?" "complete refuses already-completed goal with exit 2"
+
+  run_goal "$home" create cancel-guard --outcome "Cancel guard" --criterion "c1|Ok|true" >/dev/null
+  run_goal "$home" verify cancel-guard >/dev/null
+  run_goal "$home" cancel cancel-guard >/dev/null
+  out=$(run_goal "$home" complete cancel-guard 2>&1)
+  assert_equals "2" "$?" "complete refuses cancelled goal with exit 2"
+  out=$(run_goal "$home" block cancel-guard --reason "nope" 2>&1)
+  assert_equals "2" "$?" "block refuses cancelled goal with exit 2"
+
+  # Multi-goal commands enforce per-goal live-owner PID check when state/.lock is absent.
+  local home_own
+  home_own=$(make_home "home-multi-own")
+  rm -f "$home_own/state/.lock"
+  run_goal "$home_own" create own-goal --outcome "Owned goal" --criterion "c1|Ok|true" >/dev/null
+  sleep 30 &
+  foreign_pid=$!
+  jq --arg pid "$foreign_pid" '.ownership.session_pid = $pid' "$home_own/state/goals/own-goal.json" > "$home_own/state/goals/own-goal.tmp"
+  mv "$home_own/state/goals/own-goal.tmp" "$home_own/state/goals/own-goal.json"
+
+  out=$(run_goal "$home_own" reconcile-all 2>&1)
+  assert_equals "4" "$?" "reconcile-all refuses goal owned by live process with exit 4"
+  out=$(run_goal "$home_own" next-continuation --json 2>&1)
+  assert_equals "4" "$?" "next-continuation refuses goal owned by live process with exit 4"
+  out=$(run_goal "$home_own" status --reconcile 2>&1)
+  assert_equals "4" "$?" "status --reconcile refuses goal owned by live process with exit 4"
+  kill "$foreign_pid" 2>/dev/null || true
+  wait "$foreign_pid" 2>/dev/null || true
+
+  pass "Input validation, state transition guards, unlocked verify, and multi-goal ownership"
+}
+
+test_final_iteration_stagnation_verify_and_combined_cost() {
+  local home_iter v1 v2 v3 mid_st comp_rc
+  local home_stag s1 s2 s3 s4 stag_st
+  local home_cost_a home_cost_b ca1 ca2 ca3 cb1 cb2 cb3
+
+  # Final iteration (2/2) stays active during execution and allows verify/claim-dispatch/complete.
+  home_iter=$(make_home "home-final-iter")
+  run_goal "$home_iter" create final-iter \
+    --title "Final iteration active" \
+    --outcome "Finish on the final allowed iteration" \
+    --criterion "c1|Artifact ready|test -f '$home_iter/artifacts/final.ok'" \
+    --max-iterations 2 \
+    --stagnation-limit 5 >/dev/null
+
+  v1=$(run_goal "$home_iter" next-continuation --record-step --json)
+  assert_equals "true" "$(printf '%s' "$v1" | jq -r '.should_continue')" "iteration 1 starts"
+  run_goal "$home_iter" record-progress final-iter --summary "step 1" >/dev/null
+
+  v2=$(run_goal "$home_iter" next-continuation --record-step --json)
+  assert_equals "true" "$(printf '%s' "$v2" | jq -r '.should_continue')" "iteration 2 starts"
+  assert_equals "active" "$(printf '%s' "$v2" | jq -r '.reconciled.status')" "final iteration 2/2 stays active"
+  assert_not_contains "$(printf '%s' "$v2" | jq -r '.prompt')" "iteration limit reached" "final iteration prompt is not budget-limited"
+
+  # Mid-turn verify & claim-dispatch succeed during iteration 2/2 without premature budget-limited.
+  run_goal "$home_iter" verify final-iter >/dev/null
+  mid_st=$(run_goal "$home_iter" status final-iter --reconcile --json)
+  assert_equals "active" "$(printf '%s' "$mid_st" | jq -r '.goal.status')" "verify/reconcile mid-turn keeps iteration 2/2 active"
+  run_goal "$home_iter" claim-dispatch final-iter step-final --task t-final >/dev/null
+  assert_equals "0" "$?" "claim-dispatch succeeds during final iteration 2/2"
+
+  # Without completing, next-continuation (even without --record-step) stops at iteration limit.
+  v3=$(run_goal "$home_iter" next-continuation --json)
+  assert_equals "false" "$(printf '%s' "$v3" | jq -r '.should_continue')" "post-final-iteration next-continuation stops"
+  assert_equals "budget-limited" "$(run_goal "$home_iter" status final-iter --json | jq -r '.goal.status')" "post-final-iteration transitions to budget-limited"
+
+  # Repeated failing verify / record-criterion / no-op link-task must not defeat stagnation limit.
+  home_stag=$(make_home "home-stag-verify")
+  run_goal "$home_stag" create stag-v \
+    --title "Stagnation under repeated verify" \
+    --outcome "Stop when verify fails identically across steps" \
+    --criterion "c1|Always fails|false" \
+    --task "t-noop" \
+    --max-iterations 10 \
+    --stagnation-limit 2 >/dev/null
+
+  s1=$(run_goal "$home_stag" next-continuation --record-step --json)
+  assert_equals "true" "$(printf '%s' "$s1" | jq -r '.should_continue')" "step 1 allowed"
+  run_goal "$home_stag" verify stag-v >/dev/null
+
+  s2=$(run_goal "$home_stag" next-continuation --record-step --json)
+  assert_equals "true" "$(printf '%s' "$s2" | jq -r '.should_continue')" "step 2 allowed after pending->failed transition"
+  run_goal "$home_stag" verify stag-v >/dev/null
+  run_goal "$home_stag" record-criterion stag-v c1 --status fail --evidence "check exited 1" >/dev/null
+  run_goal "$home_stag" link-task stag-v t-noop >/dev/null
+
+  s3=$(run_goal "$home_stag" next-continuation --record-step --json)
+  assert_equals "true" "$(printf '%s' "$s3" | jq -r '.should_continue')" "step 3 records stagnation=1"
+  assert_equals "1" "$(printf '%s' "$s3" | jq -r '.reconciled.counters.stagnation_count')" "stagnation incremented to 1"
+  run_goal "$home_stag" verify stag-v >/dev/null
+  assert_equals "1" "$(jq -r '.counters.stagnation_count' "$home_stag/state/goals/stag-v.json")" "verify does not reset stagnation_count"
+
+  s4=$(run_goal "$home_stag" next-continuation --record-step --json)
+  assert_equals "false" "$(printf '%s' "$s4" | jq -r '.should_continue')" "step 4 hits stagnation_limit=2 and stops"
+  stag_st=$(run_goal "$home_stag" status stag-v --json)
+  assert_equals "blocked" "$(printf '%s' "$stag_st" | jq -r '.goal.status')" "repeated failing verify triggers stagnation block"
+
+  # Combined Pi session cost + pipeline-spend.jsonl: session first, then pipeline spend (no blind spot, no double-count).
+  home_cost_a=$(make_home "home-cost-combo-a")
+  run_goal "$home_cost_a" create combo-a \
+    --title "Combined cost order A" \
+    --outcome "Sum session and pipeline spend cleanly" \
+    --criterion "c1|Done|false" \
+    --task "task-cost-1" \
+    --max-cost 0.50 >/dev/null
+
+  ca1=$(run_goal "$home_cost_a" record-cost combo-a --cost-usd 0.10 --source pi-session-usage --json)
+  assert_equals "0.1" "$(printf '%s' "$ca1" | jq -r '.goal.counters.session_cost_usd')" "order A records session_cost_usd=0.1"
+  assert_equals "null" "$(printf '%s' "$ca1" | jq -r '.goal.counters.pipeline_cost_usd')" "order A pipeline_cost_usd initially null"
+  assert_equals "0.1" "$(printf '%s' "$ca1" | jq -r '.goal.counters.measured_cost_usd')" "order A measured_cost_usd=0.1"
+  assert_equals "pi-session-usage" "$(printf '%s' "$ca1" | jq -r '.goal.counters.cost_source')" "order A single source is pi-session-usage"
+  assert_equals "active" "$(printf '%s' "$ca1" | jq -r '.reconciled.status')" "order A remains active under 0.50 cap"
+
+  printf '{"task_id":"task-cost-1","cost_usd":0.45}\n' > "$home_cost_a/data/pipeline-spend.jsonl"
+  ca2=$(run_goal "$home_cost_a" reconcile combo-a --json)
+  assert_equals "0.1" "$(printf '%s' "$ca2" | jq -r '.goal.counters.session_cost_usd')" "order A preserves session_cost_usd=0.1"
+  assert_equals "0.45" "$(printf '%s' "$ca2" | jq -r '.goal.counters.pipeline_cost_usd')" "order A records pipeline_cost_usd=0.45"
+  assert_equals "0.55" "$(printf '%s' "$ca2" | jq -r '.goal.counters.measured_cost_usd')" "order A sums session+pipeline to 0.55"
+  assert_equals "pi-session-usage+pipeline-spend" "$(printf '%s' "$ca2" | jq -r '.goal.counters.cost_source')" "order A cost_source reports combined sources"
+  assert_equals "budget-limited" "$(printf '%s' "$ca2" | jq -r '.reconciled.status')" "order A combined cost triggers budget-limited"
+
+  ca3=$(run_goal "$home_cost_a" reconcile combo-a --json)
+  assert_equals "0.55" "$(printf '%s' "$ca3" | jq -r '.goal.counters.measured_cost_usd')" "order A repeated reconcile does not double-count"
+
+  # Combined cost reverse order: pipeline spend first, then Pi session usage, then more pipeline spend.
+  home_cost_b=$(make_home "home-cost-combo-b")
+  run_goal "$home_cost_b" create combo-b \
+    --title "Combined cost order B" \
+    --outcome "Sum pipeline then session spend cleanly" \
+    --criterion "c1|Done|false" \
+    --task "task-cost-2" \
+    --max-cost 0.60 >/dev/null
+
+  printf '{"task_id":"task-cost-2","cost_usd":0.30}\n' > "$home_cost_b/data/pipeline-spend.jsonl"
+  cb1=$(run_goal "$home_cost_b" reconcile combo-b --json)
+  assert_equals "null" "$(printf '%s' "$cb1" | jq -r '.goal.counters.session_cost_usd')" "order B session_cost_usd initially null"
+  assert_equals "0.3" "$(printf '%s' "$cb1" | jq -r '.goal.counters.pipeline_cost_usd')" "order B pipeline_cost_usd=0.3"
+  assert_equals "0.3" "$(printf '%s' "$cb1" | jq -r '.goal.counters.measured_cost_usd')" "order B measured_cost_usd=0.3"
+  assert_equals "pipeline-spend" "$(printf '%s' "$cb1" | jq -r '.goal.counters.cost_source')" "order B single source is pipeline-spend"
+
+  cb2=$(run_goal "$home_cost_b" record-cost combo-b --cost-usd 0.15 --source pi-session-usage --json)
+  assert_equals "0.15" "$(printf '%s' "$cb2" | jq -r '.goal.counters.session_cost_usd')" "order B session_cost_usd=0.15 (not mixed with pipeline)"
+  assert_equals "0.3" "$(printf '%s' "$cb2" | jq -r '.goal.counters.pipeline_cost_usd')" "order B pipeline_cost_usd remains 0.3"
+  assert_equals "0.45" "$(printf '%s' "$cb2" | jq -r '.goal.counters.measured_cost_usd')" "order B measured_cost_usd=0.45"
+  assert_equals "pi-session-usage+pipeline-spend" "$(printf '%s' "$cb2" | jq -r '.goal.counters.cost_source')" "order B combined cost_source accurate"
+  assert_equals "active" "$(printf '%s' "$cb2" | jq -r '.reconciled.status')" "order B still active under 0.60 cap"
+
+  printf '{"task_id":"task-cost-2","cost_usd":0.20}\n' >> "$home_cost_b/data/pipeline-spend.jsonl"
+  cb3=$(run_goal "$home_cost_b" reconcile combo-b --json)
+  assert_equals "0.15" "$(printf '%s' "$cb3" | jq -r '.goal.counters.session_cost_usd')" "order B session_cost_usd stays 0.15"
+  assert_equals "0.5" "$(printf '%s' "$cb3" | jq -r '.goal.counters.pipeline_cost_usd')" "order B pipeline_cost_usd updates to 0.5"
+  assert_equals "0.65" "$(printf '%s' "$cb3" | jq -r '.goal.counters.measured_cost_usd')" "order B sums to 0.65 without double-counting"
+  assert_equals "budget-limited" "$(printf '%s' "$cb3" | jq -r '.reconciled.status')" "order B triggers budget-limited at 0.65/0.60"
+
+  pass "Final iteration active window, stagnation under verify, and combined session+pipeline cost"
+}
+
+test_extension_slash_commands_rejection_and_cost_isolation() {
+  local home ext_out rc
+  home=$(make_home "home-ext-edge")
+
+  ext_out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
+    FM_ROOT_OVERRIDE="$ROOT" FM_GOAL_SCRIPT="$GOAL_SH" FM_GOAL_SKIP_CREW_STATE=1 \
+    node --input-type=module - "$GOAL_EXT" "$home" <<'EOF'
+import { writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+
+let unhandled = null;
+process.on("unhandledRejection", (err) => { unhandled = err; });
+
+const [extPath, home] = process.argv.slice(2);
+const state = `${home}/state`;
+writeFileSync(`${state}/.lock`, `${process.pid}\n`);
+
+const mod = await import(pathToFileURL(extPath).href);
+const handlers = new Map();
+const eventBus = new Map();
+const commands = new Map();
+const sent = [];
+
+const pi = {
+  on(name, fn) {
+    if (!handlers.has(name)) handlers.set(name, []);
+    handlers.get(name).push(fn);
+  },
+  events: {
+    on(name, fn) {
+      if (!eventBus.has(name)) eventBus.set(name, []);
+      eventBus.get(name).push(fn);
+    },
+    emit(name, payload) {
+      for (const fn of eventBus.get(name) ?? []) fn(payload);
+    },
+  },
+  registerCommand(name, def) { commands.set(name, def); },
+  sendMessage(msg, opts) { sent.push({ msg, opts }); },
+  async sendUserMessage() {},
+};
+
+let entries = [];
+const ctx = {
+  hasUI: true,
+  hasPendingMessages: () => false,
+  sessionManager: { getSessionId: () => "edge-sess", getEntries: () => entries },
+  ui: { notify() {}, setStatus() {} },
+};
+
+mod.default(pi);
+async function emit(name, ev = {}) {
+  for (const fn of handlers.get(name) ?? []) await fn(ev, ctx);
+}
+function goalStatus(id) {
+  return JSON.parse(spawnSync("bash", [process.env.FM_GOAL_SCRIPT, "status", id, "--json"], {
+    encoding: "utf8",
+    env: process.env,
+  }).stdout);
+}
+
+await emit("session_start", { reason: "startup" });
+
+// 1. Slash command /goal create after interactive input immediately launches continuation.
+await emit("input", { source: "interactive", text: "/goal create edge-goal --outcome 'Test slash' --criterion 'c1|Done|false' --max-iterations 10 --stagnation-limit 5" });
+await commands.get("goal").handler("create edge-goal --outcome 'Test slash' --criterion 'c1|Done|false' --max-iterations 10 --stagnation-limit 5", ctx);
+if (sent.filter((m) => m.msg.customType === "firstmate-goal-continuation").length !== 1) {
+  throw new Error("expected structured /goal create after slash input to launch continuation");
+}
+
+// 2. Abort after coordinated turn bills that turn's cost (0.10), then clears lastCoordinatedGoalId
+//    so a subsequent unrelated turn's cost (0.50) is NOT billed to edge-goal.
+entries = [{ type: "message", message: { role: "assistant", usage: { cost: { total: 0.10 } } } }];
+await emit("agent_start");
+await emit("agent_settled", { aborted: true });
+if (goalStatus("edge-goal").goal.counters.session_cost_usd !== 0.1) {
+  throw new Error(`expected 0.10 billed on aborted coordinated turn, got ${goalStatus("edge-goal").goal.counters.session_cost_usd}`);
+}
+
+// Pause edge-goal so the next interactive turn is unrelated to any goal.
+await emit("input", { source: "interactive", text: "/goal pause edge-goal" });
+await commands.get("goal").handler("pause edge-goal", ctx);
+// Also test abort clearing without pause: resume first? Wait—test without pause via .afk-contract too!
+entries = [
+  { type: "message", message: { role: "assistant", usage: { cost: { total: 0.10 } } } },
+  { type: "message", message: { role: "assistant", usage: { cost: { total: 0.50 } } } },
+];
+await emit("agent_start");
+await emit("agent_settled", { aborted: false });
+if (goalStatus("edge-goal").goal.counters.session_cost_usd !== 0.1) {
+  throw new Error(`unrelated chat turn leaked cost to edge-goal: ${goalStatus("edge-goal").goal.counters.session_cost_usd}`);
+}
+
+// 3. /goal resume after interactive slash input immediately launches continuation.
+const contsBeforeResume = sent.filter((m) => m.msg.customType === "firstmate-goal-continuation").length;
+await emit("input", { source: "interactive", text: "/goal resume edge-goal" });
+await commands.get("goal").handler("resume edge-goal", ctx);
+if (sent.filter((m) => m.msg.customType === "firstmate-goal-continuation").length !== contsBeforeResume + 1) {
+  throw new Error("expected /goal resume after slash input to launch continuation");
+}
+
+// Abort coordinated turn again without pausing, then run an unrelated turn with pending captain input:
+// cost delta of the unrelated turn must NOT leak to edge-goal.
+entries = [
+  ...entries,
+  { type: "message", message: { role: "assistant", usage: { cost: { total: 0.05 } } } },
+];
+await emit("agent_start");
+await emit("agent_settled", { aborted: true });
+if (goalStatus("edge-goal").goal.counters.session_cost_usd !== 0.15) {
+  throw new Error(`expected 0.15 after second coordinated turn, got ${goalStatus("edge-goal").goal.counters.session_cost_usd}`);
+}
+entries = [
+  ...entries,
+  { type: "message", message: { role: "assistant", usage: { cost: { total: 0.40 } } } },
+];
+await emit("agent_start");
+await emit("input", { source: "interactive", text: "captain chat message" });
+await emit("agent_settled", { aborted: false });
+if (goalStatus("edge-goal").goal.counters.session_cost_usd !== 0.15) {
+  throw new Error(`unrelated turn after aborted goal turn leaked cost: ${goalStatus("edge-goal").goal.counters.session_cost_usd}`);
+}
+
+// 4. /goal status while idle does NOT block subsequent branch settlement, and a rejected
+//    branch settlement promise causes no unhandledRejection and still evaluates continuation.
+await emit("input", { source: "interactive", text: "/goal status" });
+await commands.get("goal").handler("status", ctx);
+const contsBeforeBranch = sent.filter((m) => m.msg.customType === "firstmate-goal-continuation").length;
+const rejOffer = { accepted: true, settlement: Promise.reject(new Error("branch failed")) };
+pi.events.emit("fm-branch-supervision:dispatch", rejOffer);
+await new Promise((r) => setTimeout(r, 40));
+if (unhandled) {
+  throw new Error(`unexpected unhandledRejection from rejected branch settlement: ${unhandled}`);
+}
+if (sent.filter((m) => m.msg.customType === "firstmate-goal-continuation").length !== contsBeforeBranch + 1) {
+  throw new Error("expected continuation after rejected branch settlement following /goal status");
+}
+
+console.log("ext-edge-ok");
+EOF
+  )
+  rc=$?
+  assert_equals "0" "$rc" "extension slash-command, rejection, and cost-isolation checks exited 0"
+  assert_contains "$ext_out" "ext-edge-ok" "extension edge cases verified"
+  pass "Extension slash-command input, rejected branch settlement, and cost attribution isolation"
+}
+
 run_tests \
   test_crud_and_completion_gate \
   test_dependent_tasks_waiting_failed_check_and_completion \
@@ -922,4 +1329,7 @@ run_tests \
   test_reload_recovery_dedup_and_competing_ownership \
   test_pause_resume_and_cancel_preserve_workers \
   test_blockers_budgets_and_stagnation_stop \
-  test_worker_exemption_and_installed_firstmate_home
+  test_worker_exemption_and_installed_firstmate_home \
+  test_input_validation_and_state_invariants \
+  test_final_iteration_stagnation_verify_and_combined_cost \
+  test_extension_slash_commands_rejection_and_cost_isolation

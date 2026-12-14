@@ -76,6 +76,8 @@ type GoalReconciled = {
     iterations: number;
     elapsed_active_secs: number;
     stagnation_count: number;
+    session_cost_usd?: number | null;
+    pipeline_cost_usd?: number | null;
     measured_cost_usd: number | null;
     cost_source: string | null;
   };
@@ -493,10 +495,11 @@ export default function (pi: ExtensionAPI) {
     if (!offer || typeof offer !== "object") return;
     queueMicrotask(() => {
       if (!offer.accepted || !offer.settlement) return;
-      void offer.settlement.finally(() => {
+      const onSettled = () => {
         if (shuttingDown || agentRunActive || captainInputPending) return;
         evaluateContinuation(undefined);
-      });
+      };
+      void offer.settlement.then(onSettled, onSettled);
     });
   });
 
@@ -504,6 +507,7 @@ export default function (pi: ExtensionAPI) {
     shuttingDown = false;
     agentRunActive = false;
     captainInputPending = false;
+    lastCoordinatedGoalId = null;
     reconcileOnLifecycle(ctx as ContextLike, false);
   });
 
@@ -513,6 +517,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on?.("session_shutdown", () => {
     shuttingDown = true;
+    lastCoordinatedGoalId = null;
     pendingRecoveryMessage = null;
   });
 
@@ -530,7 +535,12 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on?.("input", (event) => {
-    const source = String((event as { source?: unknown } | undefined)?.source ?? "");
+    const inputEvent = event as { source?: unknown; text?: unknown } | undefined;
+    const source = String(inputEvent?.source ?? "");
+    const text = inputEvent?.text;
+    if (typeof text === "string" && text.trimStart().startsWith("/")) {
+      return;
+    }
     if (source === "interactive" || source === "rpc") {
       captainInputPending = true;
     }
@@ -545,6 +555,7 @@ export default function (pi: ExtensionAPI) {
     agentRunActive = false;
     const context = ctx as ContextLike | undefined;
     recordMeasuredCostDelta(context);
+    lastCoordinatedGoalId = null;
     const aborted = (event as { aborted?: unknown } | undefined)?.aborted === true;
     if (aborted) {
       captainInputPending = false;
@@ -654,6 +665,7 @@ export default function (pi: ExtensionAPI) {
         try {
           const parsed = JSON.parse(res.stdout) as { reconciled?: GoalReconciled };
           if (parsed.reconciled?.status === "active" && parsed.reconciled.actionable) {
+            captainInputPending = false;
             evaluateContinuation(context);
           }
         } catch {
@@ -682,7 +694,10 @@ export default function (pi: ExtensionAPI) {
           const res = runGoalCli(cliArgs);
           refreshFooter(context);
           present(res.ok ? res.stdout : (res.stderr || res.stdout || "goal create failed"), res.ok ? "info" : "error");
-          if (res.ok) evaluateContinuation(context);
+          if (res.ok) {
+            captainInputPending = false;
+            evaluateContinuation(context);
+          }
           return;
         }
         const request = rest.join(" ").trim();

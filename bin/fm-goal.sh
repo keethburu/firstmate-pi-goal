@@ -132,10 +132,7 @@ cleanup() {
   if [ -n "$GOAL_TMP" ] && [ -e "$GOAL_TMP" ]; then
     rm -f -- "$GOAL_TMP" 2>/dev/null || true
   fi
-  if [ "$GOAL_LOCK_HELD" -eq 1 ]; then
-    fm_lock_release "$GOALS_LOCK" 2>/dev/null || true
-    GOAL_LOCK_HELD=0
-  fi
+  release_goals_lock
 }
 trap cleanup EXIT
 
@@ -163,20 +160,39 @@ valid_id() {
 
 valid_pos_int() {
   case "$1" in
-    ''|0|*[!0-9]*) return 1 ;;
+    ''|0*|*[!0-9]*) return 1 ;;
     *) return 0 ;;
   esac
 }
 
 valid_nonneg_int() {
   case "$1" in
-    ''|*[!0-9]*) return 1 ;;
+    0) return 0 ;;
+    ''|0*|*[!0-9]*) return 1 ;;
     *) return 0 ;;
   esac
 }
 
 valid_nonneg_num() {
-  printf '%s' "$1" | grep -Eq '^[0-9]+([.][0-9]+)?$'
+  local v=$1 int_part frac_part
+  case "$v" in
+    ''|*[!0-9.]*|*.*.*) return 1 ;;
+  esac
+  case "$v" in
+    *.*)
+      int_part=${v%%.*}
+      frac_part=${v#*.}
+      [ -n "$int_part" ] && [ -n "$frac_part" ] || return 1
+      ;;
+    *)
+      int_part=$v
+      ;;
+  esac
+  case "$int_part" in
+    0) return 0 ;;
+    0*) return 1 ;;
+    *) return 0 ;;
+  esac
 }
 
 goal_path() {
@@ -197,8 +213,17 @@ acquire_goals_lock() {
   die 1 "timed out acquiring goals lock at $GOALS_LOCK"
 }
 
+release_goals_lock() {
+  if [ "$GOAL_LOCK_HELD" -eq 1 ]; then
+    fm_lock_release "$GOALS_LOCK" 2>/dev/null || true
+    GOAL_LOCK_HELD=0
+  fi
+}
+
 write_goal_atomic() {
   local path=$1 json=$2
+  [ -n "$json" ] || die 1 "refusing to write empty goal JSON: $path"
+  printf '%s' "$json" | jq -e 'type == "object"' >/dev/null 2>&1 || die 1 "refusing to write invalid goal JSON: $path"
   mkdir -p "$GOALS_DIR" || die 1 "cannot create goals directory: $GOALS_DIR"
   GOAL_TMP=$(mktemp "$GOALS_DIR/.tmp.XXXXXX") || die 1 "cannot create temp file"
   chmod 0600 "$GOAL_TMP" || die 1 "cannot chmod temp file"
@@ -318,7 +343,7 @@ parse_task_json() {
       ;;
   esac
   valid_id "$tid" || die 2 "invalid task id: $tid"
-  deps_json=$(csv_to_json_array "$deps_csv")
+  deps_json=$(csv_to_json_array "$deps_csv") || exit $?
   jq -nc \
     --arg task_id "$tid" \
     --argjson depends_on "$deps_json" \
@@ -347,11 +372,10 @@ inspect_linked_task_json() {
   local crew_state="" crew_source="" crew_detail=""
   local backlog_state="" backlog_hold_kind="" backlog_hold_reason="" backlog_pr="" backlog_report=""
   local live_state="unfiled" live_detail=""
-  local meta_kind="" meta_pr="" meta_branch=""
+  local meta_pr="" meta_branch=""
 
   if [ -f "$meta" ]; then
     meta_exists=true
-    meta_kind=$(awk -F= '$1=="kind"{print $2; exit}' "$meta" 2>/dev/null || true)
     meta_pr=$(awk -F= '$1=="pr"{print $2; exit}' "$meta" 2>/dev/null || true)
     meta_branch=$(awk -F= '$1=="branch"{print $2; exit}' "$meta" 2>/dev/null || true)
   fi
@@ -396,6 +420,9 @@ inspect_linked_task_json() {
             delete open_b[key]
             delete open_d[key]
           }
+        } else if (verb == "done" || verb == "failed") {
+          delete open_b
+          delete open_d
         }
         last_verb = verb
         last_line = line
@@ -456,6 +483,9 @@ inspect_linked_task_json() {
   if [ "$backlog_state" = "done" ]; then
     live_state="done"
     live_detail="backlog=done"
+  elif [ "$meta_exists" = true ] && [ "$crew_state" = "done" ]; then
+    live_state="done"
+    live_detail="${crew_detail:-crew-state=done}"
   elif [ "$backlog_state" = "held" ] || [ "$backlog_held" = "yes" ] || [ "$backlog_held" = "true" ]; then
     live_state="held"
     live_detail="captain hold: ${backlog_hold_reason:-held}"
@@ -544,13 +574,8 @@ inspect_linked_task_json() {
             live_detail="backlog=queued"
             ;;
           *)
-            if [ "$report_exists" = true ] && [ "$meta_kind" = "scout" ]; then
-              live_state="done"
-              live_detail="report exists"
-            else
-              live_state="unfiled"
-              live_detail="not yet filed or dispatched"
-            fi
+            live_state="unfiled"
+            live_detail="not yet filed or dispatched"
             ;;
         esac
         ;;
@@ -619,15 +644,15 @@ reconcile_goal_core() {
   owner_pid=$(effective_owner_pid)
 
   local tids_list tid tasks_live_json="[]" task_obj
-  tids_list=$(printf '%s' "$goal_json" | jq -r '.linked_tasks[].task_id')
+  tids_list=$(printf '%s' "$goal_json" | jq -r '.linked_tasks[].task_id') || die 1 "failed to read linked tasks from $gfile"
   while IFS= read -r tid; do
     [ -n "$tid" ] || continue
-    task_obj=$(inspect_linked_task_json "$tid")
-    tasks_live_json=$(jq -nc --argjson arr "$tasks_live_json" --argjson obj "$task_obj" '$arr + [$obj]')
+    task_obj=$(inspect_linked_task_json "$tid") || die 1 "failed to inspect linked task: $tid"
+    tasks_live_json=$(jq -nc --argjson arr "$tasks_live_json" --argjson obj "$task_obj" '$arr + [$obj]') || die 1 "failed to accumulate linked tasks"
   done <<<"$tids_list"
 
   local task_ids_json pipeline_cost
-  task_ids_json=$(printf '%s' "$goal_json" | jq -c '[.linked_tasks[].task_id]')
+  task_ids_json=$(printf '%s' "$goal_json" | jq -c '[.linked_tasks[].task_id]') || die 1 "failed to read linked task ids from $gfile"
   pipeline_cost=$(measure_pipeline_spend_for_tasks "$task_ids_json")
 
   local result_json updated_goal
@@ -668,12 +693,54 @@ reconcile_goal_core() {
        else 0 end)
     ) as $elapsed_secs |
     (
-      if $pipeline_cost != null and ($goal.counters.cost_source == null or $goal.counters.cost_source == "pipeline-spend") then
-        { cost: $pipeline_cost, source: "pipeline-spend" }
-      elif ($goal.counters.measured_cost_usd // null) != null then
-        { cost: $goal.counters.measured_cost_usd, source: ($goal.counters.cost_source // "recorded") }
+      if ($goal.counters.session_cost_usd // null) != null then $goal.counters.session_cost_usd
+      elif ($goal.counters.measured_cost_usd // null) != null and ($goal.counters.cost_source // "") != "" and $goal.counters.cost_source != "pipeline-spend" then $goal.counters.measured_cost_usd
+      else null end
+    ) as $sess_cost |
+    (
+      if ($goal.counters.session_cost_source // null) != null then $goal.counters.session_cost_source
+      elif ($goal.counters.cost_source // "") != "" and $goal.counters.cost_source != "pipeline-spend" then $goal.counters.cost_source
+      else "recorded" end
+    ) as $sess_src |
+    (
+      if $pipeline_cost != null then ($pipeline_cost * 1000000 | round / 1000000)
+      elif ($goal.counters.pipeline_cost_usd // null) != null then $goal.counters.pipeline_cost_usd
+      elif ($goal.counters.measured_cost_usd // null) != null and $goal.counters.cost_source == "pipeline-spend" then $goal.counters.measured_cost_usd
+      else null end
+    ) as $pipe_cost |
+    (
+      if $sess_cost != null and $pipe_cost != null then
+        {
+          session_cost: $sess_cost,
+          session_source: $sess_src,
+          pipeline_cost: $pipe_cost,
+          cost: (($sess_cost + $pipe_cost) * 1000000 | round / 1000000),
+          source: ($sess_src + "+pipeline-spend")
+        }
+      elif $sess_cost != null then
+        {
+          session_cost: $sess_cost,
+          session_source: $sess_src,
+          pipeline_cost: null,
+          cost: $sess_cost,
+          source: $sess_src
+        }
+      elif $pipe_cost != null then
+        {
+          session_cost: null,
+          session_source: null,
+          pipeline_cost: $pipe_cost,
+          cost: $pipe_cost,
+          source: "pipeline-spend"
+        }
       else
-        { cost: null, source: null }
+        {
+          session_cost: null,
+          session_source: null,
+          pipeline_cost: null,
+          cost: null,
+          source: null
+        }
       end
     ) as $cost_info |
     (
@@ -698,7 +765,7 @@ reconcile_goal_core() {
           ),
           freeze_clock: false
         }
-      elif ($goal.counters.iterations // 0) >= ($goal.limits.max_iterations // 20) then
+      elif ($goal.counters.iterations // 0) > ($goal.limits.max_iterations // 20) then
         {
           next_status: "budget-limited",
           reason: ("iteration limit reached (" + (($goal.counters.iterations // 0) | tostring) + "/" + (($goal.limits.max_iterations // 20) | tostring) + ")"),
@@ -807,6 +874,9 @@ reconcile_goal_core() {
       | .status = $verdict.next_status
       | .status_reason = $verdict.reason
       | .next_action = $verdict.recommended_action
+      | .counters.session_cost_usd = $cost_info.session_cost
+      | .counters.session_cost_source = $cost_info.session_source
+      | .counters.pipeline_cost_usd = $cost_info.pipeline_cost
       | .counters.measured_cost_usd = $cost_info.cost
       | .counters.cost_source = $cost_info.source
       | if $verdict.freeze_clock then
@@ -852,7 +922,7 @@ reconcile_goal_core() {
   ') || die 1 "failed to reconcile goal JSON"
 
   if [ "$do_mutate" -eq 1 ]; then
-    updated_goal=$(printf '%s' "$result_json" | jq -c '.goal')
+    updated_goal=$(printf '%s' "$result_json" | jq -c '.goal') || die 1 "failed to extract reconciled goal JSON"
     write_goal_atomic "$gfile" "$updated_goal"
   fi
   printf '%s\n' "$result_json"
@@ -893,54 +963,72 @@ cmd_create() {
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --title) shift; title=${1:-} ;;
-      --outcome) shift; outcome=${1:-} ;;
-      --scope) shift; scope=${1:-} ;;
+      --title)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--title requires a non-empty value"
+        shift; title=$1
+        ;;
+      --outcome)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--outcome requires a non-empty value"
+        shift; outcome=$1
+        ;;
+      --scope)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--scope requires a non-empty value"
+        shift; scope=$1
+        ;;
       --criterion)
+        [ "$#" -ge 2 ] || die 2 "--criterion requires a value"
         shift
-        crit_obj=$(parse_criterion_json "${1:-}")
-        criteria_json=$(jq -nc --argjson arr "$criteria_json" --argjson obj "$crit_obj" '$arr + [$obj]')
+        crit_obj=$(parse_criterion_json "$1") || exit $?
+        criteria_json=$(jq -nc --argjson arr "$criteria_json" --argjson obj "$crit_obj" '$arr + [$obj]') || die 1 "failed to build criteria JSON"
         ;;
       --constraint)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--constraint requires a non-empty value"
         shift
-        [ -n "${1:-}" ] || die 2 "--constraint requires a value"
-        constraints_json=$(jq -nc --argjson arr "$constraints_json" --arg v "$1" '$arr + [$v]')
+        constraints_json=$(jq -nc --argjson arr "$constraints_json" --arg v "$1" '$arr + [$v]') || die 1 "failed to build constraints JSON"
         ;;
       --captain-input)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--captain-input requires a non-empty value"
         shift
-        [ -n "${1:-}" ] || die 2 "--captain-input requires a value"
-        captain_inputs_json=$(jq -nc --argjson arr "$captain_inputs_json" --arg v "$1" '$arr + [$v]')
+        captain_inputs_json=$(jq -nc --argjson arr "$captain_inputs_json" --arg v "$1" '$arr + [$v]') || die 1 "failed to build captain-input JSON"
         ;;
       --task)
+        [ "$#" -ge 2 ] || die 2 "--task requires a value"
         shift
-        task_obj=$(parse_task_json "${1:-}")
-        tasks_json=$(jq -nc --argjson arr "$tasks_json" --argjson obj "$task_obj" '$arr + [$obj]')
+        task_obj=$(parse_task_json "$1") || exit $?
+        tasks_json=$(jq -nc --argjson arr "$tasks_json" --argjson obj "$task_obj" '$arr + [$obj]') || die 1 "failed to build linked tasks JSON"
         ;;
       --max-iterations)
+        [ "$#" -ge 2 ] || die 2 "--max-iterations requires a value"
         shift
-        valid_pos_int "${1:-}" || die 2 "--max-iterations must be a positive integer"
+        valid_pos_int "$1" || die 2 "--max-iterations must be a positive integer"
         max_iterations=$1
         ;;
       --max-duration)
+        [ "$#" -ge 2 ] || die 2 "--max-duration requires a value"
         shift
-        valid_nonneg_int "${1:-}" || die 2 "--max-duration must be a non-negative integer (seconds)"
+        valid_nonneg_int "$1" || die 2 "--max-duration must be a non-negative integer (seconds)"
         max_duration=$1
         ;;
       --stagnation-limit)
+        [ "$#" -ge 2 ] || die 2 "--stagnation-limit requires a value"
         shift
-        valid_pos_int "${1:-}" || die 2 "--stagnation-limit must be a positive integer"
+        valid_pos_int "$1" || die 2 "--stagnation-limit must be a positive integer"
         stagnation_limit=$1
         ;;
       --max-cost)
+        [ "$#" -ge 2 ] || die 2 "--max-cost requires a value"
         shift
-        if [ "${1:-}" = none ]; then
+        if [ "$1" = none ]; then
           max_cost="null"
         else
-          valid_nonneg_num "${1:-}" || die 2 "--max-cost must be a non-negative number or 'none'"
+          valid_nonneg_num "$1" || die 2 "--max-cost must be a non-negative number or 'none'"
           max_cost=$1
         fi
         ;;
-      --session-id) shift; session_id=${1:-} ;;
+      --session-id)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--session-id requires a non-empty value"
+        shift; session_id=$1
+        ;;
       --json) json_out=1 ;;
       *) die 2 "unknown option for create: $1" ;;
     esac
@@ -950,11 +1038,11 @@ cmd_create() {
   [ -n "$title" ] || title="$id"
   [ -n "$outcome" ] || die 2 "create requires --outcome"
   local crit_count
-  crit_count=$(printf '%s' "$criteria_json" | jq 'length')
+  crit_count=$(printf '%s' "$criteria_json" | jq 'length') || die 1 "failed to count criteria"
   [ "$crit_count" -gt 0 ] || die 2 "create requires at least one --criterion"
 
   local dup_cids
-  dup_cids=$(printf '%s' "$criteria_json" | jq -r '[.[].id] | group_by(.) | map(select(length > 1) | .[0]) | join(",")')
+  dup_cids=$(printf '%s' "$criteria_json" | jq -r '[.[].id] | group_by(.) | map(select(length > 1) | .[0]) | join(",")') || die 1 "failed to check duplicate criteria"
   [ -z "$dup_cids" ] || die 2 "duplicate criterion id(s): $dup_cids"
 
   acquire_goals_lock
@@ -1012,6 +1100,9 @@ cmd_create() {
         stagnation_count: 0,
         last_progress_fingerprint: "",
         last_step_at: null,
+        session_cost_usd: null,
+        session_cost_source: null,
+        pipeline_cost_usd: null,
         measured_cost_usd: null,
         cost_source: null
       },
@@ -1027,11 +1118,11 @@ cmd_create() {
       paused_at: null,
       cancelled_at: null
     }
-  ')
+  ') || die 1 "failed to build goal JSON"
   write_goal_atomic "$gfile" "$goal_json"
 
   local rec
-  rec=$(reconcile_goal_core "$gfile" 1 "$session_id" 1)
+  rec=$(reconcile_goal_core "$gfile" 1 "$session_id" 1) || exit $?
   if [ "$json_out" -eq 1 ]; then
     printf '%s\n' "$rec"
   else
@@ -1052,63 +1143,108 @@ cmd_edit() {
   assert_session_mutation_authority "$gfile"
 
   local goal_json
-  goal_json=$(cat "$gfile")
+  goal_json=$(cat "$gfile") || die 1 "cannot read goal file: $gfile"
   local json_out=0 crit_obj
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --title) shift; goal_json=$(printf '%s' "$goal_json" | jq -c --arg v "${1:-}" '.title = $v') ;;
-      --outcome) shift; goal_json=$(printf '%s' "$goal_json" | jq -c --arg v "${1:-}" '.outcome = $v') ;;
-      --scope) shift; goal_json=$(printf '%s' "$goal_json" | jq -c --arg v "${1:-}" '.scope = $v') ;;
-      --next-action) shift; goal_json=$(printf '%s' "$goal_json" | jq -c --arg v "${1:-}" '.next_action = $v') ;;
-      --clear-constraints) goal_json=$(printf '%s' "$goal_json" | jq -c '.constraints = []') ;;
-      --add-constraint) shift; goal_json=$(printf '%s' "$goal_json" | jq -c --arg v "${1:-}" '.constraints += [$v]') ;;
-      --clear-captain-inputs) goal_json=$(printf '%s' "$goal_json" | jq -c '.captain_input_conditions = []') ;;
-      --add-captain-input) shift; goal_json=$(printf '%s' "$goal_json" | jq -c --arg v "${1:-}" '.captain_input_conditions += [$v]') ;;
-      --add-criterion)
+      --title)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--title requires a non-empty value"
         shift
-        crit_obj=$(parse_criterion_json "${1:-}")
+        goal_json=$(printf '%s' "$goal_json" | jq -c --arg v "$1" '.title = $v') || die 1 "failed to update goal JSON"
+        ;;
+      --outcome)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--outcome requires a non-empty value"
+        shift
+        goal_json=$(printf '%s' "$goal_json" | jq -c --arg v "$1" '.outcome = $v') || die 1 "failed to update goal JSON"
+        ;;
+      --scope)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--scope requires a non-empty value"
+        shift
+        goal_json=$(printf '%s' "$goal_json" | jq -c --arg v "$1" '.scope = $v') || die 1 "failed to update goal JSON"
+        ;;
+      --next-action)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--next-action requires a non-empty value"
+        shift
+        goal_json=$(printf '%s' "$goal_json" | jq -c --arg v "$1" '.next_action = $v') || die 1 "failed to update goal JSON"
+        ;;
+      --clear-constraints)
+        goal_json=$(printf '%s' "$goal_json" | jq -c '.constraints = []') || die 1 "failed to update goal JSON"
+        ;;
+      --add-constraint)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--add-constraint requires a non-empty value"
+        shift
+        goal_json=$(printf '%s' "$goal_json" | jq -c --arg v "$1" '.constraints += [$v]') || die 1 "failed to update goal JSON"
+        ;;
+      --clear-captain-inputs)
+        goal_json=$(printf '%s' "$goal_json" | jq -c '.captain_input_conditions = []') || die 1 "failed to update goal JSON"
+        ;;
+      --add-captain-input)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--add-captain-input requires a non-empty value"
+        shift
+        goal_json=$(printf '%s' "$goal_json" | jq -c --arg v "$1" '.captain_input_conditions += [$v]') || die 1 "failed to update goal JSON"
+        ;;
+      --add-criterion)
+        [ "$#" -ge 2 ] || die 2 "--add-criterion requires a value"
+        shift
+        crit_obj=$(parse_criterion_json "$1") || exit $?
         local new_cid
-        new_cid=$(printf '%s' "$crit_obj" | jq -r '.id')
+        new_cid=$(printf '%s' "$crit_obj" | jq -r '.id') || die 1 "failed to read criterion id"
         if printf '%s' "$goal_json" | jq -e --arg cid "$new_cid" '.criteria | any(.id == $cid)' >/dev/null; then
           die 2 "criterion already exists: $new_cid (use --update-criterion to edit it)"
         fi
-        goal_json=$(printf '%s' "$goal_json" | jq -c --argjson c "$crit_obj" '.criteria += [$c]')
+        goal_json=$(printf '%s' "$goal_json" | jq -c --argjson c "$crit_obj" '.criteria += [$c]') || die 1 "failed to update goal JSON"
         ;;
       --update-criterion)
+        [ "$#" -ge 2 ] || die 2 "--update-criterion requires a value"
         shift
-        crit_obj=$(parse_criterion_json "${1:-}")
+        crit_obj=$(parse_criterion_json "$1") || exit $?
         local upd_cid
-        upd_cid=$(printf '%s' "$crit_obj" | jq -r '.id')
+        upd_cid=$(printf '%s' "$crit_obj" | jq -r '.id') || die 1 "failed to read criterion id"
         if ! printf '%s' "$goal_json" | jq -e --arg cid "$upd_cid" '.criteria | any(.id == $cid)' >/dev/null; then
           die 2 "criterion not found: $upd_cid"
         fi
         goal_json=$(printf '%s' "$goal_json" | jq -c --argjson c "$crit_obj" '
-          .criteria |= map(if .id == $c.id then .description = $c.description | .check = $c.check else . end)
-        ')
+          .criteria |= map(
+            if .id == $c.id then
+              if .description != $c.description or .check != $c.check then
+                .description = $c.description
+                | .check = $c.check
+                | .status = "pending"
+                | .evidence = ""
+                | .ref = ""
+                | .checked_at = null
+              else . end
+            else . end
+          )
+        ') || die 1 "failed to update goal JSON"
         ;;
       --max-iterations)
+        [ "$#" -ge 2 ] || die 2 "--max-iterations requires a value"
         shift
-        valid_pos_int "${1:-}" || die 2 "--max-iterations must be a positive integer"
-        goal_json=$(printf '%s' "$goal_json" | jq -c --argjson v "$1" '.limits.max_iterations = $v')
+        valid_pos_int "$1" || die 2 "--max-iterations must be a positive integer"
+        goal_json=$(printf '%s' "$goal_json" | jq -c --argjson v "$1" '.limits.max_iterations = $v') || die 1 "failed to update goal JSON"
         ;;
       --max-duration)
+        [ "$#" -ge 2 ] || die 2 "--max-duration requires a value"
         shift
-        valid_nonneg_int "${1:-}" || die 2 "--max-duration must be a non-negative integer"
-        goal_json=$(printf '%s' "$goal_json" | jq -c --argjson v "$1" '.limits.max_duration_secs = $v')
+        valid_nonneg_int "$1" || die 2 "--max-duration must be a non-negative integer"
+        goal_json=$(printf '%s' "$goal_json" | jq -c --argjson v "$1" '.limits.max_duration_secs = $v') || die 1 "failed to update goal JSON"
         ;;
       --stagnation-limit)
+        [ "$#" -ge 2 ] || die 2 "--stagnation-limit requires a value"
         shift
-        valid_pos_int "${1:-}" || die 2 "--stagnation-limit must be a positive integer"
-        goal_json=$(printf '%s' "$goal_json" | jq -c --argjson v "$1" '.limits.stagnation_limit = $v')
+        valid_pos_int "$1" || die 2 "--stagnation-limit must be a positive integer"
+        goal_json=$(printf '%s' "$goal_json" | jq -c --argjson v "$1" '.limits.stagnation_limit = $v') || die 1 "failed to update goal JSON"
         ;;
       --max-cost)
+        [ "$#" -ge 2 ] || die 2 "--max-cost requires a value"
         shift
-        if [ "${1:-}" = none ]; then
-          goal_json=$(printf '%s' "$goal_json" | jq -c '.limits.max_cost_usd = null')
+        if [ "$1" = none ]; then
+          goal_json=$(printf '%s' "$goal_json" | jq -c '.limits.max_cost_usd = null') || die 1 "failed to update goal JSON"
         else
-          valid_nonneg_num "${1:-}" || die 2 "--max-cost must be a non-negative number or 'none'"
-          goal_json=$(printf '%s' "$goal_json" | jq -c --argjson v "$1" '.limits.max_cost_usd = $v')
+          valid_nonneg_num "$1" || die 2 "--max-cost must be a non-negative number or 'none'"
+          goal_json=$(printf '%s' "$goal_json" | jq -c --argjson v "$1" '.limits.max_cost_usd = $v') || die 1 "failed to update goal JSON"
         fi
         ;;
       --json) json_out=1 ;;
@@ -1119,11 +1255,11 @@ cmd_edit() {
 
   local now
   now=$(now_epoch)
-  goal_json=$(printf '%s' "$goal_json" | jq -c --argjson now "$now" '.updated_at = $now')
+  goal_json=$(printf '%s' "$goal_json" | jq -c --argjson now "$now" '.updated_at = $now') || die 1 "failed to update goal JSON"
   write_goal_atomic "$gfile" "$goal_json"
 
   local rec
-  rec=$(reconcile_goal_core "$gfile" 0 "" 0)
+  rec=$(reconcile_goal_core "$gfile" 0 "" 0) || exit $?
   if [ "$json_out" -eq 1 ]; then
     printf '%s\n' "$rec"
   else
@@ -1141,9 +1277,18 @@ cmd_link_task() {
   local deps_csv="" role="" note="" json_out=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --depends-on) shift; deps_csv=${1:-} ;;
-      --role) shift; role=${1:-} ;;
-      --note) shift; note=${1:-} ;;
+      --depends-on)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--depends-on requires a non-empty value"
+        shift; deps_csv=$1
+        ;;
+      --role)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--role requires a non-empty value"
+        shift; role=$1
+        ;;
+      --note)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--note requires a non-empty value"
+        shift; note=$1
+        ;;
       --json) json_out=1 ;;
       *) die 2 "unknown option for link-task: $1" ;;
     esac
@@ -1155,7 +1300,7 @@ cmd_link_task() {
   acquire_goals_lock
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
-  deps_json=$(csv_to_json_array "$deps_csv")
+  deps_json=$(csv_to_json_array "$deps_csv") || die 1 "failed to parse --depends-on"
   now=$(now_epoch)
 
   goal_json=$(jq -c \
@@ -1175,12 +1320,11 @@ cmd_link_task() {
     else
       .linked_tasks += [{task_id:$tid, depends_on:$deps, role:$role, note:$note}]
     end
-    | .counters.stagnation_count = 0
     | .updated_at = $now
-  ' "$gfile")
+  ' "$gfile") || die 1 "failed to update goal JSON"
   write_goal_atomic "$gfile" "$goal_json"
   local rec
-  rec=$(reconcile_goal_core "$gfile" 0 "" 1)
+  rec=$(reconcile_goal_core "$gfile" 0 "" 1) || exit $?
   if [ "$json_out" -eq 1 ]; then
     printf '%s\n' "$rec"
   else
@@ -1198,8 +1342,14 @@ cmd_claim_dispatch() {
   local tid="" session_id="" json_out=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --task) shift; tid=${1:-} ;;
-      --session-id) shift; session_id=${1:-} ;;
+      --task)
+        [ "$#" -ge 2 ] || die 2 "--task requires a value"
+        shift; tid=$1
+        ;;
+      --session-id)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--session-id requires a non-empty value"
+        shift; session_id=$1
+        ;;
       --json) json_out=1 ;;
       *) die 2 "unknown option for claim-dispatch: $1" ;;
     esac
@@ -1214,15 +1364,15 @@ cmd_claim_dispatch() {
   assert_session_mutation_authority "$gfile"
 
   local status
-  status=$(jq -r '.status' "$gfile")
+  status=$(jq -r '.status' "$gfile") || die 1 "failed to read goal status"
   case "$status" in
-    paused|cancelled|completed|budget-limited)
+    paused|cancelled|completed|budget-limited|blocked)
       die 2 "refusing dispatch claim while goal $id is $status"
       ;;
   esac
 
   local existing_task
-  existing_task=$(jq -r --arg k "$step_key" '.ownership.dispatch_claims[$k].task_id // ""' "$gfile")
+  existing_task=$(jq -r --arg k "$step_key" '.ownership.dispatch_claims[$k].task_id // ""' "$gfile") || die 1 "failed to read dispatch claims"
   if [ -n "$existing_task" ]; then
     if [ "$json_out" -eq 1 ]; then
       jq -nc --arg goal_id "$id" --arg step_key "$step_key" --arg task_id "$existing_task" \
@@ -1234,8 +1384,8 @@ cmd_claim_dispatch() {
   fi
 
   local task_info live_state
-  task_info=$(inspect_linked_task_json "$tid")
-  live_state=$(printf '%s' "$task_info" | jq -r '.live_state')
+  task_info=$(inspect_linked_task_json "$tid") || die 1 "failed to inspect linked task: $tid"
+  live_state=$(printf '%s' "$task_info" | jq -r '.live_state') || die 1 "failed to read task live state"
   case "$live_state" in
     in_flight|paused|done|held)
       if [ "$json_out" -eq 1 ]; then
@@ -1247,6 +1397,20 @@ cmd_claim_dispatch() {
       exit 3
       ;;
   esac
+
+  local existing_step
+  existing_step=$(jq -r --arg tid "$tid" '
+    (.ownership.dispatch_claims // {} | to_entries | map(select(.value.task_id == $tid)) | .[0].key) // ""
+  ' "$gfile") || die 1 "failed to read dispatch claims"
+  if [ -n "$existing_step" ]; then
+    if [ "$json_out" -eq 1 ]; then
+      jq -nc --arg goal_id "$id" --arg step_key "$step_key" --arg task_id "$tid" --arg existing_step_key "$existing_step" \
+        '{ok:false, reason:"task_already_claimed", goal_id:$goal_id, step_key:$step_key, task_id:$task_id, existing_step_key:$existing_step_key}'
+    else
+      printf 'fm-goal: duplicate dispatch refused: task %s already claimed by step %s\n' "$tid" "$existing_step" >&2
+    fi
+    exit 3
+  fi
 
   local now owner_pid goal_json
   now=$(now_epoch)
@@ -1268,7 +1432,7 @@ cmd_claim_dispatch() {
     | .ownership.claimed_at = $now
     | .counters.stagnation_count = 0
     | .updated_at = $now
-  ' "$gfile")
+  ' "$gfile") || die 1 "failed to update goal JSON"
   write_goal_atomic "$gfile" "$goal_json"
   if [ "$json_out" -eq 1 ]; then
     jq -nc --arg goal_id "$id" --arg step_key "$step_key" --arg task_id "$tid" --argjson now "$now" \
@@ -1287,8 +1451,14 @@ cmd_record_progress() {
   local summary="" evidence="" json_out=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --summary) shift; summary=${1:-} ;;
-      --evidence) shift; evidence=${1:-} ;;
+      --summary)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--summary requires a non-empty value"
+        shift; summary=$1
+        ;;
+      --evidence)
+        [ "$#" -ge 2 ] || die 2 "--evidence requires a value"
+        shift; evidence=$1
+        ;;
       --json) json_out=1 ;;
       *) die 2 "unknown option for record-progress: $1" ;;
     esac
@@ -1311,7 +1481,7 @@ cmd_record_progress() {
     | (if ($evidence | length) > 0 then .evidence += [{at:$now, criterion_id:null, summary:$summary, ref:$evidence}] else . end)
     | .counters.stagnation_count = 0
     | .updated_at = $now
-  ' "$gfile")
+  ' "$gfile") || die 1 "failed to update goal JSON"
   write_goal_atomic "$gfile" "$goal_json"
   if [ "$json_out" -eq 1 ]; then
     printf '%s\n' "$goal_json"
@@ -1330,9 +1500,18 @@ cmd_record_criterion() {
   local status="" evidence="" ref="" json_out=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --status) shift; status=${1:-} ;;
-      --evidence) shift; evidence=${1:-} ;;
-      --ref) shift; ref=${1:-} ;;
+      --status)
+        [ "$#" -ge 2 ] || die 2 "--status requires a value"
+        shift; status=$1
+        ;;
+      --evidence)
+        [ "$#" -ge 2 ] || die 2 "--evidence requires a value"
+        shift; evidence=$1
+        ;;
+      --ref)
+        [ "$#" -ge 2 ] || die 2 "--ref requires a value"
+        shift; ref=$1
+        ;;
       --json) json_out=1 ;;
       *) die 2 "unknown option for record-criterion: $1" ;;
     esac
@@ -1373,12 +1552,11 @@ cmd_record_criterion() {
       else . end
     )
     | .evidence += [{at:$now, criterion_id:$cid, summary:($status + ": " + $evidence), ref:$ref}]
-    | .counters.stagnation_count = 0
     | .updated_at = $now
-  ' "$gfile")
+  ' "$gfile") || die 1 "failed to update goal JSON"
   write_goal_atomic "$gfile" "$goal_json"
   local rec
-  rec=$(reconcile_goal_core "$gfile" 0 "" 1)
+  rec=$(reconcile_goal_core "$gfile" 0 "" 1) || exit $?
   if [ "$json_out" -eq 1 ]; then
     printf '%s\n' "$rec"
   else
@@ -1395,10 +1573,16 @@ cmd_verify() {
   local only_cid="" timeout_secs=30 json_out=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --criterion) shift; only_cid=${1:-} ;;
-      --timeout)
+      --criterion)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--criterion requires a non-empty value"
         shift
-        valid_pos_int "${1:-}" || die 2 "--timeout must be a positive integer"
+        valid_id "$1" || die 2 "invalid criterion id: $1"
+        only_cid=$1
+        ;;
+      --timeout)
+        [ "$#" -ge 2 ] || die 2 "--timeout requires a value"
+        shift
+        valid_pos_int "$1" || die 2 "--timeout must be a positive integer"
         timeout_secs=$1
         ;;
       --json) json_out=1 ;;
@@ -1407,34 +1591,36 @@ cmd_verify() {
     shift
   done
 
-  local gfile goal_json
+  local gfile goal_json checks_plan
   gfile=$(goal_path "$id")
   acquire_goals_lock
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
-  goal_json=$(cat "$gfile")
+  goal_json=$(cat "$gfile") || die 1 "cannot read goal file: $gfile"
+  if [ -n "$only_cid" ]; then
+    if ! printf '%s' "$goal_json" | jq -e --arg cid "$only_cid" '.criteria | any(.id == $cid)' >/dev/null; then
+      die 2 "criterion not found in goal $id: $only_cid"
+    fi
+  fi
+  checks_plan=$(printf '%s' "$goal_json" | jq -c --arg only "$only_cid" '
+    [ .criteria[] | select(($only == "" or .id == $only) and ((.check // "") | length > 0)) | {id, check} ]
+  ') || die 1 "failed to snapshot verification checks"
+  release_goals_lock
 
-  local now cid check_cmd out rc c_status evidence
-  now=$(now_epoch)
+  local plan_len idx=0 cid check_cmd out rc c_status evidence checked_at
   local results_json="[]"
-  local cids
-  cids=$(printf '%s' "$goal_json" | jq -r '.criteria[].id')
+  plan_len=$(printf '%s' "$checks_plan" | jq 'length') || die 1 "failed to read verification plan"
 
-  while IFS= read -r cid; do
-    [ -n "$cid" ] || continue
-    if [ -n "$only_cid" ] && [ "$cid" != "$only_cid" ]; then
-      continue
-    fi
-    check_cmd=$(printf '%s' "$goal_json" | jq -r --arg cid "$cid" '.criteria[] | select(.id == $cid) | .check // ""')
-    if [ -z "$check_cmd" ]; then
-      continue
-    fi
+  while [ "$idx" -lt "$plan_len" ]; do
+    cid=$(printf '%s' "$checks_plan" | jq -r --argjson i "$idx" '.[$i].id') || die 1 "failed to read check id"
+    check_cmd=$(printf '%s' "$checks_plan" | jq -r --argjson i "$idx" '.[$i].check') || die 1 "failed to read check command"
     rc=0
     if command -v timeout >/dev/null 2>&1; then
       out=$(timeout "$timeout_secs" bash -c "$check_cmd" 2>&1) || rc=$?
     else
       out=$(bash -c "$check_cmd" 2>&1) || rc=$?
     fi
+    checked_at=$(now_epoch)
     # Keep evidence concise and single-line safe.
     out=$(printf '%s' "$out" | tr '\r\n' ' ' | cut -c1-400)
     if [ "$rc" -eq 0 ]; then
@@ -1444,31 +1630,44 @@ cmd_verify() {
       c_status="failed"
       evidence="check exited $rc${out:+: $out}"
     fi
-    goal_json=$(printf '%s' "$goal_json" | jq -c \
-      --arg cid "$cid" \
+    results_json=$(jq -nc \
+      --argjson arr "$results_json" \
+      --arg id "$cid" \
+      --arg check "$check_cmd" \
       --arg status "$c_status" \
       --arg evidence "$evidence" \
-      --argjson now "$now" '
-      .criteria |= map(
-        if .id == $cid then
-          .status = $status
-          | .evidence = $evidence
-          | .checked_at = $now
-        else . end
-      )
-      | .evidence += [{at:$now, criterion_id:$cid, summary:($status + ": " + $evidence), ref:"verify"}]
-      | .counters.stagnation_count = 0
-      | .updated_at = $now
-    ')
-    results_json=$(jq -nc --argjson arr "$results_json" --arg id "$cid" --arg status "$c_status" --arg evidence "$evidence" \
-      '$arr + [{id:$id, status:$status, evidence:$evidence}]')
-  done <<<"$cids"
+      --argjson checked_at "$checked_at" \
+      '$arr + [{id:$id, check:$check, status:$status, evidence:$evidence, checked_at:$checked_at}]') || die 1 "failed to record check result"
+    idx=$((idx + 1))
+  done
+
+  local now
+  acquire_goals_lock
+  [ -f "$gfile" ] || die 2 "goal not found: $id"
+  assert_session_mutation_authority "$gfile"
+  now=$(now_epoch)
+  goal_json=$(jq -c --argjson results "$results_json" --argjson now "$now" '
+    reduce $results[] as $r (
+      .;
+      if (.criteria | any(.id == $r.id and .check == $r.check)) then
+        .criteria |= map(
+          if .id == $r.id then
+            .status = $r.status
+            | .evidence = $r.evidence
+            | .checked_at = $r.checked_at
+          else . end
+        )
+        | .evidence += [{at:$r.checked_at, criterion_id:$r.id, summary:($r.status + ": " + $r.evidence), ref:"verify"}]
+        | .updated_at = $now
+      else . end
+    )
+  ' "$gfile") || die 1 "failed to update goal JSON"
 
   write_goal_atomic "$gfile" "$goal_json"
   local rec
-  rec=$(reconcile_goal_core "$gfile" 0 "" 1)
+  rec=$(reconcile_goal_core "$gfile" 0 "" 1) || exit $?
   if [ "$json_out" -eq 1 ]; then
-    jq -nc --argjson rec "$rec" --argjson checks "$results_json" '$rec + {checks_run:$checks}'
+    jq -nc --argjson rec "$rec" --argjson checks "$results_json" '$rec + {checks_run: ($checks | map({id, status, evidence}))}'
   else
     format_goal_status_text "$rec"
   fi
@@ -1483,8 +1682,14 @@ cmd_record_cost() {
   local cost_usd="" source="" set_mode=0 json_out=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --cost-usd) shift; cost_usd=${1:-} ;;
-      --source) shift; source=${1:-} ;;
+      --cost-usd)
+        [ "$#" -ge 2 ] || die 2 "--cost-usd requires a value"
+        shift; cost_usd=$1
+        ;;
+      --source)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--source requires a non-empty value"
+        shift; source=$1
+        ;;
       --set) set_mode=1 ;;
       --json) json_out=1 ;;
       *) die 2 "unknown option for record-cost: $1" ;;
@@ -1506,17 +1711,64 @@ cmd_record_cost() {
     --arg source "$source" \
     --argjson set_mode "$set_mode" \
     --argjson now "$now" '
-    .counters.measured_cost_usd = (
-      if $set_mode == 1 or .counters.measured_cost_usd == null then $delta
-      else ((.counters.measured_cost_usd + $delta) * 1000000 | round / 1000000)
+    (
+      if (.counters.session_cost_usd // null) != null then .counters.session_cost_usd
+      elif (.counters.measured_cost_usd // null) != null and (.counters.cost_source // "") != "" and .counters.cost_source != "pipeline-spend" then .counters.measured_cost_usd
+      else null end
+    ) as $prev_sess |
+    (
+      if (.counters.session_cost_source // null) != null then .counters.session_cost_source
+      elif (.counters.cost_source // "") != "" and .counters.cost_source != "pipeline-spend" then .counters.cost_source
+      else null end
+    ) as $prev_sess_src |
+    (
+      if (.counters.pipeline_cost_usd // null) != null then .counters.pipeline_cost_usd
+      elif (.counters.measured_cost_usd // null) != null and .counters.cost_source == "pipeline-spend" then .counters.measured_cost_usd
+      else null end
+    ) as $prev_pipe |
+    (
+      if $source == "pipeline-spend" then
+        {
+          sess: $prev_sess,
+          sess_src: $prev_sess_src,
+          pipe: (
+            if $set_mode == 1 or $prev_pipe == null then ($delta * 1000000 | round / 1000000)
+            else (($prev_pipe + $delta) * 1000000 | round / 1000000)
+            end
+          )
+        }
+      else
+        {
+          sess: (
+            if $set_mode == 1 or $prev_sess == null then ($delta * 1000000 | round / 1000000)
+            else (($prev_sess + $delta) * 1000000 | round / 1000000)
+            end
+          ),
+          sess_src: $source,
+          pipe: $prev_pipe
+        }
       end
-    )
-    | .counters.cost_source = $source
+    ) as $next |
+    .counters.session_cost_usd = $next.sess
+    | .counters.session_cost_source = $next.sess_src
+    | .counters.pipeline_cost_usd = $next.pipe
+    | .counters.measured_cost_usd = (
+        if $next.sess != null and $next.pipe != null then (($next.sess + $next.pipe) * 1000000 | round / 1000000)
+        elif $next.sess != null then $next.sess
+        elif $next.pipe != null then $next.pipe
+        else null end
+      )
+    | .counters.cost_source = (
+        if $next.sess != null and $next.pipe != null then (($next.sess_src // "recorded") + "+pipeline-spend")
+        elif $next.sess != null then ($next.sess_src // "recorded")
+        elif $next.pipe != null then "pipeline-spend"
+        else null end
+      )
     | .updated_at = $now
-  ' "$gfile")
+  ' "$gfile") || die 1 "failed to update goal JSON"
   write_goal_atomic "$gfile" "$goal_json"
   local rec
-  rec=$(reconcile_goal_core "$gfile" 0 "" 1)
+  rec=$(reconcile_goal_core "$gfile" 0 "" 1) || exit $?
   if [ "$json_out" -eq 1 ]; then
     printf '%s\n' "$rec"
   else
@@ -1533,7 +1785,10 @@ cmd_pause() {
   local reason="paused by captain" json_out=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --reason) shift; reason=${1:-paused by captain} ;;
+      --reason)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--reason requires a non-empty value"
+        shift; reason=$1
+        ;;
       --json) json_out=1 ;;
       *) die 2 "unknown option for pause: $1" ;;
     esac
@@ -1546,7 +1801,7 @@ cmd_pause() {
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
   local cur_status
-  cur_status=$(jq -r '.status' "$gfile")
+  cur_status=$(jq -r '.status' "$gfile") || die 1 "failed to read goal status"
   case "$cur_status" in
     completed|cancelled) die 2 "cannot pause goal $id because it is already $cur_status" ;;
   esac
@@ -1567,11 +1822,11 @@ cmd_pause() {
     | .counters.active_since = null
     | .paused_at = $now
     | .updated_at = $now
-  ' "$gfile")
+  ' "$gfile") || die 1 "failed to update goal JSON"
   write_goal_atomic "$gfile" "$goal_json"
 
   local rec
-  rec=$(reconcile_goal_core "$gfile" 0 "" 0)
+  rec=$(reconcile_goal_core "$gfile" 0 "" 0) || exit $?
   if [ "$json_out" -eq 1 ]; then
     printf '%s\n' "$rec"
   else
@@ -1588,7 +1843,10 @@ cmd_resume() {
   local session_id="" json_out=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --session-id) shift; session_id=${1:-} ;;
+      --session-id)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--session-id requires a non-empty value"
+        shift; session_id=$1
+        ;;
       --json) json_out=1 ;;
       *) die 2 "unknown option for resume: $1" ;;
     esac
@@ -1600,7 +1858,7 @@ cmd_resume() {
   acquire_goals_lock
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
-  cur_status=$(jq -r '.status' "$gfile")
+  cur_status=$(jq -r '.status' "$gfile") || die 1 "failed to read goal status"
   case "$cur_status" in
     completed|cancelled) die 2 "cannot resume goal $id because it is already $cur_status" ;;
   esac
@@ -1611,8 +1869,14 @@ cmd_resume() {
     --arg owner_pid "$owner_pid" \
     --arg session_id "$session_id" \
     --argjson now "$now" '
+    (
+      (.counters.elapsed_active_secs // 0) +
+      (if (.counters.active_since // null) != null and $now > .counters.active_since
+       then ($now - .counters.active_since) else 0 end)
+    ) as $elapsed |
     .status = "active"
     | .status_reason = "resumed"
+    | .counters.elapsed_active_secs = $elapsed
     | .counters.active_since = $now
     | .counters.stagnation_count = 0
     | .counters.last_progress_fingerprint = ""
@@ -1621,11 +1885,11 @@ cmd_resume() {
     | (if ($session_id | length) > 0 then .ownership.session_id = $session_id else . end)
     | .paused_at = null
     | .updated_at = $now
-  ' "$gfile")
+  ' "$gfile") || die 1 "failed to update goal JSON"
   write_goal_atomic "$gfile" "$goal_json"
 
   local rec
-  rec=$(reconcile_goal_core "$gfile" 1 "$session_id" 1)
+  rec=$(reconcile_goal_core "$gfile" 1 "$session_id" 1) || exit $?
   if [ "$json_out" -eq 1 ]; then
     printf '%s\n' "$rec"
   else
@@ -1642,8 +1906,14 @@ cmd_block() {
   local reason="" next_action="" json_out=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --reason) shift; reason=${1:-} ;;
-      --next-action) shift; next_action=${1:-} ;;
+      --reason)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--reason requires a non-empty value"
+        shift; reason=$1
+        ;;
+      --next-action)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--next-action requires a non-empty value"
+        shift; next_action=$1
+        ;;
       --json) json_out=1 ;;
       *) die 2 "unknown option for block: $1" ;;
     esac
@@ -1652,11 +1922,15 @@ cmd_block() {
   [ -n "$reason" ] || die 2 "block requires --reason"
   [ -n "$next_action" ] || next_action="captain input needed: $reason"
 
-  local gfile now goal_json
+  local gfile now goal_json cur_status
   gfile=$(goal_path "$id")
   acquire_goals_lock
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
+  cur_status=$(jq -r '.status' "$gfile") || die 1 "failed to read goal status"
+  case "$cur_status" in
+    completed|cancelled) die 2 "cannot block goal $id because it is already $cur_status" ;;
+  esac
   now=$(now_epoch)
 
   goal_json=$(jq -c \
@@ -1674,11 +1948,11 @@ cmd_block() {
     | .counters.elapsed_active_secs = $elapsed
     | .counters.active_since = null
     | .updated_at = $now
-  ' "$gfile")
+  ' "$gfile") || die 1 "failed to update goal JSON"
   write_goal_atomic "$gfile" "$goal_json"
 
   local rec
-  rec=$(reconcile_goal_core "$gfile" 0 "" 0)
+  rec=$(reconcile_goal_core "$gfile" 0 "" 0) || exit $?
   if [ "$json_out" -eq 1 ]; then
     printf '%s\n' "$rec"
   else
@@ -1695,18 +1969,25 @@ cmd_cancel() {
   local reason="cancelled by captain" json_out=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --reason) shift; reason=${1:-cancelled by captain} ;;
+      --reason)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--reason requires a non-empty value"
+        shift; reason=$1
+        ;;
       --json) json_out=1 ;;
       *) die 2 "unknown option for cancel: $1" ;;
     esac
     shift
   done
 
-  local gfile now goal_json
+  local gfile now goal_json cur_status
   gfile=$(goal_path "$id")
   acquire_goals_lock
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
+  cur_status=$(jq -r '.status' "$gfile") || die 1 "failed to read goal status"
+  case "$cur_status" in
+    completed|cancelled) die 2 "cannot cancel goal $id because it is already $cur_status" ;;
+  esac
   now=$(now_epoch)
 
   goal_json=$(jq -c \
@@ -1724,11 +2005,11 @@ cmd_cancel() {
     | .counters.active_since = null
     | .cancelled_at = $now
     | .updated_at = $now
-  ' "$gfile")
+  ' "$gfile") || die 1 "failed to update goal JSON"
   write_goal_atomic "$gfile" "$goal_json"
 
   local rec
-  rec=$(reconcile_goal_core "$gfile" 0 "" 0)
+  rec=$(reconcile_goal_core "$gfile" 0 "" 0) || exit $?
   if [ "$json_out" -eq 1 ]; then
     printf '%s\n' "$rec"
   else
@@ -1745,21 +2026,28 @@ cmd_complete() {
   local summary="all acceptance criteria verified with concrete evidence" json_out=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --summary) shift; summary=${1:-$summary} ;;
+      --summary)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--summary requires a non-empty value"
+        shift; summary=$1
+        ;;
       --json) json_out=1 ;;
       *) die 2 "unknown option for complete: $1" ;;
     esac
     shift
   done
 
-  local gfile now goal_json missing
+  local gfile now goal_json missing cur_status
   gfile=$(goal_path "$id")
   acquire_goals_lock
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
+  cur_status=$(jq -r '.status' "$gfile") || die 1 "failed to read goal status"
+  case "$cur_status" in
+    completed|cancelled) die 2 "cannot complete goal $id because it is already $cur_status" ;;
+  esac
 
   local total_crit
-  total_crit=$(jq '.criteria | length' "$gfile")
+  total_crit=$(jq '.criteria | length' "$gfile") || die 1 "failed to read goal criteria"
   [ "$total_crit" -gt 0 ] || die 2 "cannot complete goal $id: no acceptance criteria defined"
 
   missing=$(jq -r '
@@ -1767,7 +2055,7 @@ cmd_complete() {
     | map(select(.status != "passed" or ((.evidence // "") | length == 0)))
     | map(.id + " (" + .status + (if ((.evidence // "") | length == 0) then ", missing evidence" else "" end) + ")")
     | join(", ")
-  ' "$gfile")
+  ' "$gfile") || die 1 "failed to read goal criteria"
   if [ -n "$missing" ]; then
     die 2 "cannot complete goal $id: unverified acceptance criteria: $missing"
   fi
@@ -1789,11 +2077,11 @@ cmd_complete() {
     | .counters.active_since = null
     | .completed_at = $now
     | .updated_at = $now
-  ' "$gfile")
+  ' "$gfile") || die 1 "failed to update goal JSON"
   write_goal_atomic "$gfile" "$goal_json"
 
   local rec
-  rec=$(reconcile_goal_core "$gfile" 0 "" 0)
+  rec=$(reconcile_goal_core "$gfile" 0 "" 0) || exit $?
   if [ "$json_out" -eq 1 ]; then
     printf '%s\n' "$rec"
   else
@@ -1811,7 +2099,10 @@ cmd_reconcile() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --claim) do_claim=1 ;;
-      --session-id) shift; session_id=${1:-} ;;
+      --session-id)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--session-id requires a non-empty value"
+        shift; session_id=$1
+        ;;
       --json) json_out=1 ;;
       *) die 2 "unknown option for reconcile: $1" ;;
     esac
@@ -1825,7 +2116,7 @@ cmd_reconcile() {
   assert_session_mutation_authority "$gfile"
 
   local rec
-  rec=$(reconcile_goal_core "$gfile" "$do_claim" "$session_id" 1)
+  rec=$(reconcile_goal_core "$gfile" "$do_claim" "$session_id" 1) || exit $?
   if [ "$json_out" -eq 1 ]; then
     printf '%s\n' "$rec"
   else
@@ -1838,7 +2129,10 @@ cmd_reconcile_all() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --claim) do_claim=1 ;;
-      --session-id) shift; session_id=${1:-} ;;
+      --session-id)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--session-id requires a non-empty value"
+        shift; session_id=$1
+        ;;
       --json) json_out=1 ;;
       *) die 2 "unknown option for reconcile-all: $1" ;;
     esac
@@ -1850,8 +2144,12 @@ cmd_reconcile_all() {
   local results="[]" gfile rec
   for gfile in "$GOALS_DIR"/*.json; do
     [ -f "$gfile" ] || continue
-    rec=$(reconcile_goal_core "$gfile" "$do_claim" "$session_id" 1)
-    results=$(jq -nc --argjson arr "$results" --argjson obj "$rec" '$arr + [$obj]')
+    assert_session_mutation_authority "$gfile"
+  done
+  for gfile in "$GOALS_DIR"/*.json; do
+    [ -f "$gfile" ] || continue
+    rec=$(reconcile_goal_core "$gfile" "$do_claim" "$session_id" 1) || exit $?
+    results=$(jq -nc --argjson arr "$results" --argjson obj "$rec" '$arr + [$obj]') || die 1 "failed to accumulate reconcile results"
   done
 
   if [ "$json_out" -eq 1 ]; then
@@ -1872,7 +2170,10 @@ cmd_next_continuation() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --record-step) record_step=1 ;;
-      --session-id) shift; session_id=${1:-} ;;
+      --session-id)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die 2 "--session-id requires a non-empty value"
+        shift; session_id=$1
+        ;;
       --json) json_out=1 ;;
       *) die 2 "unknown option for next-continuation: $1" ;;
     esac
@@ -1882,29 +2183,64 @@ cmd_next_continuation() {
   acquire_goals_lock
   assert_session_mutation_authority ""
 
-  local now selected_json="null" stopped_json="[]" gfile prev_status rec next_status actionable
+  local now selected_json="null" stopped_json="[]" gfile prev_status rec next_status actionable rec_obj
   local fp last_fp stag stag_limit iters max_iters updated_goal
   now=$(now_epoch)
 
   for gfile in "$GOALS_DIR"/*.json; do
     [ -f "$gfile" ] || continue
-    prev_status=$(jq -r '.status' "$gfile")
+    prev_status=$(jq -r '.status' "$gfile") || die 1 "failed to read goal status: $gfile"
+    case "$prev_status" in
+      paused|completed|cancelled|budget-limited|blocked)
+        continue
+        ;;
+    esac
+    assert_session_mutation_authority "$gfile"
+  done
+
+  for gfile in "$GOALS_DIR"/*.json; do
+    [ -f "$gfile" ] || continue
+    prev_status=$(jq -r '.status' "$gfile") || die 1 "failed to read goal status: $gfile"
     case "$prev_status" in
       paused|completed|cancelled|budget-limited|blocked)
         continue
         ;;
     esac
 
-    rec=$(reconcile_goal_core "$gfile" 1 "$session_id" 1)
-    next_status=$(printf '%s' "$rec" | jq -r '.reconciled.status')
-    actionable=$(printf '%s' "$rec" | jq -r '.reconciled.actionable')
+    rec=$(reconcile_goal_core "$gfile" 1 "$session_id" 1) || exit $?
+    next_status=$(printf '%s' "$rec" | jq -r '.reconciled.status') || die 1 "failed to read reconciled status"
+    actionable=$(printf '%s' "$rec" | jq -r '.reconciled.actionable') || die 1 "failed to read reconciled actionable flag"
 
     if [ "$next_status" = "budget-limited" ] || [ "$next_status" = "blocked" ]; then
-      stopped_json=$(jq -nc --argjson arr "$stopped_json" --argjson r "$(printf '%s' "$rec" | jq -c '.reconciled')" '$arr + [$r]')
+      rec_obj=$(printf '%s' "$rec" | jq -c '.reconciled') || die 1 "failed to read reconciled summary"
+      stopped_json=$(jq -nc --argjson arr "$stopped_json" --argjson r "$rec_obj" '$arr + [$r]') || die 1 "failed to accumulate stopped goals"
       continue
     fi
 
     if [ "$next_status" != "active" ] || [ "$actionable" != "true" ]; then
+      continue
+    fi
+
+    iters=$(jq -r '.counters.iterations // 0' "$gfile") || die 1 "failed to read goal iterations"
+    max_iters=$(jq -r '.limits.max_iterations // 20' "$gfile") || die 1 "failed to read goal max_iterations"
+    if [ "$iters" -ge "$max_iters" ]; then
+      updated_goal=$(jq -c --argjson now "$now" --arg reason "iteration limit reached ($iters/$max_iters)" '
+        (
+          (.counters.elapsed_active_secs // 0) +
+          (if (.counters.active_since // null) != null and $now > .counters.active_since
+           then ($now - .counters.active_since) else 0 end)
+        ) as $elapsed |
+        .status = "budget-limited"
+        | .status_reason = $reason
+        | .next_action = "raise --max-iterations and resume, or cancel; already-running workers preserved"
+        | .counters.elapsed_active_secs = $elapsed
+        | .counters.active_since = null
+        | .updated_at = $now
+      ' "$gfile") || die 1 "failed to update goal JSON"
+      write_goal_atomic "$gfile" "$updated_goal"
+      rec=$(reconcile_goal_core "$gfile" 0 "" 0) || exit $?
+      rec_obj=$(printf '%s' "$rec" | jq -c '.reconciled') || die 1 "failed to read reconciled summary"
+      stopped_json=$(jq -nc --argjson arr "$stopped_json" --argjson r "$rec_obj" '$arr + [$r]') || die 1 "failed to accumulate stopped goals"
       continue
     fi
 
@@ -1914,32 +2250,10 @@ cmd_next_continuation() {
     fi
 
     if [ "$record_step" -eq 1 ]; then
-      fp=$(printf '%s' "$rec" | jq -r '.reconciled.progress_fingerprint')
-      last_fp=$(jq -r '.counters.last_progress_fingerprint // ""' "$gfile")
-      stag=$(jq -r '.counters.stagnation_count // 0' "$gfile")
-      stag_limit=$(jq -r '.limits.stagnation_limit // 3' "$gfile")
-      iters=$(jq -r '.counters.iterations // 0' "$gfile")
-      max_iters=$(jq -r '.limits.max_iterations // 20' "$gfile")
-
-      if [ "$iters" -ge "$max_iters" ]; then
-        updated_goal=$(jq -c --argjson now "$now" --arg reason "iteration limit reached ($iters/$max_iters)" '
-          (
-            (.counters.elapsed_active_secs // 0) +
-            (if (.counters.active_since // null) != null and $now > .counters.active_since
-             then ($now - .counters.active_since) else 0 end)
-          ) as $elapsed |
-          .status = "budget-limited"
-          | .status_reason = $reason
-          | .next_action = "raise --max-iterations and resume, or cancel; already-running workers preserved"
-          | .counters.elapsed_active_secs = $elapsed
-          | .counters.active_since = null
-          | .updated_at = $now
-        ' "$gfile")
-        write_goal_atomic "$gfile" "$updated_goal"
-        rec=$(reconcile_goal_core "$gfile" 0 "" 0)
-        stopped_json=$(jq -nc --argjson arr "$stopped_json" --argjson r "$(printf '%s' "$rec" | jq -c '.reconciled')" '$arr + [$r]')
-        continue
-      fi
+      fp=$(printf '%s' "$rec" | jq -r '.reconciled.progress_fingerprint') || die 1 "failed to read progress fingerprint"
+      last_fp=$(jq -r '.counters.last_progress_fingerprint // ""' "$gfile") || die 1 "failed to read last progress fingerprint"
+      stag=$(jq -r '.counters.stagnation_count // 0' "$gfile") || die 1 "failed to read stagnation count"
+      stag_limit=$(jq -r '.limits.stagnation_limit // 3' "$gfile") || die 1 "failed to read stagnation limit"
 
       if [ -n "$last_fp" ] && [ "$fp" = "$last_fp" ]; then
         stag=$((stag + 1))
@@ -1962,10 +2276,11 @@ cmd_next_continuation() {
           | .counters.elapsed_active_secs = $elapsed
           | .counters.active_since = null
           | .updated_at = $now
-        ' "$gfile")
+        ' "$gfile") || die 1 "failed to update goal JSON"
         write_goal_atomic "$gfile" "$updated_goal"
-        rec=$(reconcile_goal_core "$gfile" 0 "" 0)
-        stopped_json=$(jq -nc --argjson arr "$stopped_json" --argjson r "$(printf '%s' "$rec" | jq -c '.reconciled')" '$arr + [$r]')
+        rec=$(reconcile_goal_core "$gfile" 0 "" 0) || exit $?
+        rec_obj=$(printf '%s' "$rec" | jq -c '.reconciled') || die 1 "failed to read reconciled summary"
+        stopped_json=$(jq -nc --argjson arr "$stopped_json" --argjson r "$rec_obj" '$arr + [$r]') || die 1 "failed to accumulate stopped goals"
         continue
       fi
 
@@ -1979,9 +2294,9 @@ cmd_next_continuation() {
         | .counters.last_progress_fingerprint = $fp
         | .counters.last_step_at = $now
         | .updated_at = $now
-      ' "$gfile")
+      ' "$gfile") || die 1 "failed to update goal JSON"
       write_goal_atomic "$gfile" "$updated_goal"
-      rec=$(reconcile_goal_core "$gfile" 0 "" 0)
+      rec=$(reconcile_goal_core "$gfile" 0 "" 0) || exit $?
     fi
 
     selected_json=$rec
@@ -2031,7 +2346,7 @@ cmd_next_continuation() {
         )
       }
     end
-  ')
+  ') || die 1 "failed to build continuation verdict JSON"
 
   if [ "$json_out" -eq 1 ]; then
     printf '%s\n' "$verdict_json"
@@ -2071,9 +2386,9 @@ cmd_status() {
     if [ "$do_reconcile" -eq 1 ]; then
       acquire_goals_lock
       assert_session_mutation_authority "$gfile"
-      rec=$(reconcile_goal_core "$gfile" 0 "" 1)
+      rec=$(reconcile_goal_core "$gfile" 0 "" 1) || exit $?
     else
-      rec=$(reconcile_goal_core "$gfile" 0 "" 0)
+      rec=$(reconcile_goal_core "$gfile" 0 "" 0) || exit $?
     fi
     if [ "$json_out" -eq 1 ]; then
       printf '%s\n' "$rec"
@@ -2087,11 +2402,15 @@ cmd_status() {
   if [ "$do_reconcile" -eq 1 ]; then
     acquire_goals_lock
     assert_session_mutation_authority ""
+    for gfile in "$GOALS_DIR"/*.json; do
+      [ -f "$gfile" ] || continue
+      assert_session_mutation_authority "$gfile"
+    done
   fi
   for gfile in "$GOALS_DIR"/*.json; do
     [ -f "$gfile" ] || continue
-    rec=$(reconcile_goal_core "$gfile" 0 "" "$do_reconcile")
-    results=$(jq -nc --argjson arr "$results" --argjson obj "$rec" '$arr + [$obj]')
+    rec=$(reconcile_goal_core "$gfile" 0 "" "$do_reconcile") || exit $?
+    results=$(jq -nc --argjson arr "$results" --argjson obj "$rec" '$arr + [$obj]') || die 1 "failed to accumulate status results"
   done
 
   if [ "$json_out" -eq 1 ]; then
@@ -2128,8 +2447,8 @@ cmd_list() {
     if [ "$active_only" -eq 1 ]; then
       case "$st" in completed|cancelled) continue ;; esac
     fi
-    rec=$(reconcile_goal_core "$gfile" 0 "" 0)
-    results=$(jq -nc --argjson arr "$results" --argjson obj "$rec" '$arr + [$obj]')
+    rec=$(reconcile_goal_core "$gfile" 0 "" 0) || exit $?
+    results=$(jq -nc --argjson arr "$results" --argjson obj "$rec" '$arr + [$obj]') || die 1 "failed to accumulate list results"
   done
 
   if [ "$json_out" -eq 1 ]; then
@@ -2156,7 +2475,7 @@ cmd_digest() {
     st=$(jq -r '.status' "$gfile" 2>/dev/null || continue)
     case "$st" in completed|cancelled) continue ;; esac
     found=1
-    rec=$(reconcile_goal_core "$gfile" 0 "" 0)
+    rec=$(reconcile_goal_core "$gfile" 0 "" 0) || exit $?
     printf '%s' "$rec" | jq -r '
       .goal as $g | .reconciled as $r |
       "- \($g.id) [\($r.status)] \($g.title) | criteria=\($r.criteria_summary.passed | length)/\($r.criteria_summary.total) | tasks: done=\($r.completed_tasks | join(",") | if . == "" then "none" else . end) running=\($r.running_tasks | join(",") | if . == "" then "none" else . end) ready=\($r.ready_tasks | join(",") | if . == "" then "none" else . end) | iter=\($r.counters.iterations)/\($r.limits.max_iterations) | next: \($r.recommended_action)"

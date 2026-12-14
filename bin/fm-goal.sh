@@ -304,6 +304,14 @@ assert_session_mutation_authority() {
   fi
 }
 
+assert_goal_not_terminal() {
+  local gfile=$1 id=$2 action=$3 cur_status
+  cur_status=$(jq -r '.status' "$gfile") || die 1 "failed to read goal status"
+  case "$cur_status" in
+    completed|cancelled) die 2 "cannot $action goal $id because it is already $cur_status" ;;
+  esac
+}
+
 # Parse a criterion spec: "id|description" or "id|description|check_cmd"
 parse_criterion_json() {
   local spec=$1 cid rest desc check
@@ -1141,6 +1149,7 @@ cmd_edit() {
   acquire_goals_lock
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
+  assert_goal_not_terminal "$gfile" "$id" "edit"
 
   local goal_json
   goal_json=$(cat "$gfile") || die 1 "cannot read goal file: $gfile"
@@ -1300,6 +1309,7 @@ cmd_link_task() {
   acquire_goals_lock
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
+  assert_goal_not_terminal "$gfile" "$id" "link task to"
   deps_json=$(csv_to_json_array "$deps_csv") || die 1 "failed to parse --depends-on"
   now=$(now_epoch)
 
@@ -1471,6 +1481,7 @@ cmd_record_progress() {
   acquire_goals_lock
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
+  assert_goal_not_terminal "$gfile" "$id" "record progress on"
   now=$(now_epoch)
 
   goal_json=$(jq -c \
@@ -1532,6 +1543,7 @@ cmd_record_criterion() {
   acquire_goals_lock
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
+  assert_goal_not_terminal "$gfile" "$id" "record criterion on"
   if ! jq -e --arg cid "$cid" '.criteria | any(.id == $cid)' "$gfile" >/dev/null; then
     die 2 "criterion not found in goal $id: $cid"
   fi
@@ -1596,6 +1608,7 @@ cmd_verify() {
   acquire_goals_lock
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
+  assert_goal_not_terminal "$gfile" "$id" "verify"
   goal_json=$(cat "$gfile") || die 1 "cannot read goal file: $gfile"
   if [ -n "$only_cid" ]; then
     if ! printf '%s' "$goal_json" | jq -e --arg cid "$only_cid" '.criteria | any(.id == $cid)' >/dev/null; then
@@ -1645,6 +1658,7 @@ cmd_verify() {
   acquire_goals_lock
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
+  assert_goal_not_terminal "$gfile" "$id" "verify"
   now=$(now_epoch)
   goal_json=$(jq -c --argjson results "$results_json" --argjson now "$now" '
     reduce $results[] as $r (
@@ -1800,11 +1814,7 @@ cmd_pause() {
   acquire_goals_lock
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
-  local cur_status
-  cur_status=$(jq -r '.status' "$gfile") || die 1 "failed to read goal status"
-  case "$cur_status" in
-    completed|cancelled) die 2 "cannot pause goal $id because it is already $cur_status" ;;
-  esac
+  assert_goal_not_terminal "$gfile" "$id" "pause"
 
   now=$(now_epoch)
   goal_json=$(jq -c \
@@ -1853,15 +1863,12 @@ cmd_resume() {
     shift
   done
 
-  local gfile now owner_pid goal_json cur_status
+  local gfile now owner_pid goal_json
   gfile=$(goal_path "$id")
   acquire_goals_lock
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
-  cur_status=$(jq -r '.status' "$gfile") || die 1 "failed to read goal status"
-  case "$cur_status" in
-    completed|cancelled) die 2 "cannot resume goal $id because it is already $cur_status" ;;
-  esac
+  assert_goal_not_terminal "$gfile" "$id" "resume"
 
   now=$(now_epoch)
   owner_pid=$(effective_owner_pid)
@@ -1874,17 +1881,31 @@ cmd_resume() {
       (if (.counters.active_since // null) != null and $now > .counters.active_since
        then ($now - .counters.active_since) else 0 end)
     ) as $elapsed |
-    .status = "active"
-    | .status_reason = "resumed"
-    | .counters.elapsed_active_secs = $elapsed
-    | .counters.active_since = $now
-    | .counters.stagnation_count = 0
-    | .counters.last_progress_fingerprint = ""
-    | .ownership.session_pid = $owner_pid
-    | .ownership.claimed_at = $now
-    | (if ($session_id | length) > 0 then .ownership.session_id = $session_id else . end)
-    | .paused_at = null
-    | .updated_at = $now
+    (.counters.iterations // 0) as $iters |
+    (.limits.max_iterations // 20) as $max_iters |
+    if .status == "budget-limited" and $iters >= $max_iters then
+      .status = "budget-limited"
+      | .status_reason = ("iteration limit reached (" + ($iters | tostring) + "/" + ($max_iters | tostring) + ")")
+      | .next_action = "raise --max-iterations and resume, or cancel; already-running workers preserved"
+      | .counters.elapsed_active_secs = $elapsed
+      | .counters.active_since = null
+      | .ownership.session_pid = $owner_pid
+      | .ownership.claimed_at = $now
+      | (if ($session_id | length) > 0 then .ownership.session_id = $session_id else . end)
+      | .updated_at = $now
+    else
+      .status = "active"
+      | .status_reason = "resumed"
+      | .counters.elapsed_active_secs = $elapsed
+      | .counters.active_since = $now
+      | .counters.stagnation_count = 0
+      | .counters.last_progress_fingerprint = ""
+      | .ownership.session_pid = $owner_pid
+      | .ownership.claimed_at = $now
+      | (if ($session_id | length) > 0 then .ownership.session_id = $session_id else . end)
+      | .paused_at = null
+      | .updated_at = $now
+    end
   ' "$gfile") || die 1 "failed to update goal JSON"
   write_goal_atomic "$gfile" "$goal_json"
 
@@ -1922,15 +1943,12 @@ cmd_block() {
   [ -n "$reason" ] || die 2 "block requires --reason"
   [ -n "$next_action" ] || next_action="captain input needed: $reason"
 
-  local gfile now goal_json cur_status
+  local gfile now goal_json
   gfile=$(goal_path "$id")
   acquire_goals_lock
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
-  cur_status=$(jq -r '.status' "$gfile") || die 1 "failed to read goal status"
-  case "$cur_status" in
-    completed|cancelled) die 2 "cannot block goal $id because it is already $cur_status" ;;
-  esac
+  assert_goal_not_terminal "$gfile" "$id" "block"
   now=$(now_epoch)
 
   goal_json=$(jq -c \
@@ -1979,15 +1997,12 @@ cmd_cancel() {
     shift
   done
 
-  local gfile now goal_json cur_status
+  local gfile now goal_json
   gfile=$(goal_path "$id")
   acquire_goals_lock
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
-  cur_status=$(jq -r '.status' "$gfile") || die 1 "failed to read goal status"
-  case "$cur_status" in
-    completed|cancelled) die 2 "cannot cancel goal $id because it is already $cur_status" ;;
-  esac
+  assert_goal_not_terminal "$gfile" "$id" "cancel"
   now=$(now_epoch)
 
   goal_json=$(jq -c \
@@ -2036,15 +2051,12 @@ cmd_complete() {
     shift
   done
 
-  local gfile now goal_json missing cur_status
+  local gfile now goal_json missing
   gfile=$(goal_path "$id")
   acquire_goals_lock
   [ -f "$gfile" ] || die 2 "goal not found: $id"
   assert_session_mutation_authority "$gfile"
-  cur_status=$(jq -r '.status' "$gfile") || die 1 "failed to read goal status"
-  case "$cur_status" in
-    completed|cancelled) die 2 "cannot complete goal $id because it is already $cur_status" ;;
-  esac
+  assert_goal_not_terminal "$gfile" "$id" "complete"
 
   local total_crit
   total_crit=$(jq '.criteria | length' "$gfile") || die 1 "failed to read goal criteria"

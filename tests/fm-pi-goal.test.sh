@@ -1008,7 +1008,7 @@ test_input_validation_and_state_invariants() {
   out=$(run_goal "$home" resume inv-goal --json)
   assert_equals "done" "$(printf '%s' "$out" | jq -r '.reconciled.tasks[] | select(.task_id == "t-inv") | .live_state')" "done status supersedes prior blocked status"
 
-  # Terminal-state guards: completed and cancelled goals cannot be mutated by block/cancel/complete.
+  # Terminal-state guards: completed and cancelled goals reject mutating commands except record-cost.
   run_goal "$home" verify inv-goal --criterion c1 >/dev/null
   run_goal "$home" complete inv-goal >/dev/null
   out=$(run_goal "$home" block inv-goal --reason "nope" 2>&1)
@@ -1017,6 +1017,21 @@ test_input_validation_and_state_invariants() {
   assert_equals "2" "$?" "cancel refuses completed goal with exit 2"
   out=$(run_goal "$home" complete inv-goal 2>&1)
   assert_equals "2" "$?" "complete refuses already-completed goal with exit 2"
+  out=$(run_goal "$home" edit inv-goal --add-criterion "c3|Extra|false" 2>&1)
+  assert_equals "2" "$?" "edit refuses completed goal with exit 2"
+  out=$(run_goal "$home" link-task inv-goal t-extra 2>&1)
+  assert_equals "2" "$?" "link-task refuses completed goal with exit 2"
+  out=$(run_goal "$home" record-progress inv-goal --summary "late" 2>&1)
+  assert_equals "2" "$?" "record-progress refuses completed goal with exit 2"
+  out=$(run_goal "$home" record-criterion inv-goal c1 --status fail --evidence "bad" 2>&1)
+  assert_equals "2" "$?" "record-criterion refuses completed goal with exit 2"
+  out=$(run_goal "$home" verify inv-goal 2>&1)
+  assert_equals "2" "$?" "verify refuses completed goal with exit 2"
+  assert_equals "true" "$(run_goal "$home" status inv-goal --json | jq -r '.reconciled.criteria_summary.all_passed')" "completed goal preserves all_passed criteria invariant"
+
+  out=$(run_goal "$home" record-cost inv-goal --cost-usd 0.05 --source pi-session-usage --json)
+  assert_equals "0" "$?" "record-cost remains allowed on completed goal for end-of-turn attribution"
+  assert_equals "completed" "$(printf '%s' "$out" | jq -r '.reconciled.status')" "record-cost on completed goal preserves completed status"
 
   run_goal "$home" create cancel-guard --outcome "Cancel guard" --criterion "c1|Ok|true" >/dev/null
   run_goal "$home" verify cancel-guard >/dev/null
@@ -1025,6 +1040,23 @@ test_input_validation_and_state_invariants() {
   assert_equals "2" "$?" "complete refuses cancelled goal with exit 2"
   out=$(run_goal "$home" block cancel-guard --reason "nope" 2>&1)
   assert_equals "2" "$?" "block refuses cancelled goal with exit 2"
+  out=$(run_goal "$home" edit cancel-guard --title "Renamed" 2>&1)
+  assert_equals "2" "$?" "edit refuses cancelled goal with exit 2"
+  out=$(run_goal "$home" link-task cancel-guard t-extra 2>&1)
+  assert_equals "2" "$?" "link-task refuses cancelled goal with exit 2"
+  out=$(run_goal "$home" record-progress cancel-guard --summary "late" 2>&1)
+  assert_equals "2" "$?" "record-progress refuses cancelled goal with exit 2"
+  out=$(run_goal "$home" record-criterion cancel-guard c1 --status fail --evidence "bad" 2>&1)
+  assert_equals "2" "$?" "record-criterion refuses cancelled goal with exit 2"
+  out=$(run_goal "$home" verify cancel-guard 2>&1)
+  assert_equals "2" "$?" "verify refuses cancelled goal with exit 2"
+
+  # verify re-checks terminal state after re-acquiring the lock if the goal becomes cancelled mid-check.
+  run_goal "$home" create mid-cancel --outcome "Cancel during verify" \
+    --criterion "c1|Cancels while unlocked|FM_HOME='$home' FM_STATE_OVERRIDE='$home/state' FM_DATA_OVERRIDE='$home/data' FM_GOAL_SKIP_CREW_STATE=1 bash '$GOAL_SH' cancel mid-cancel" >/dev/null
+  out=$(run_goal "$home" verify mid-cancel 2>&1)
+  assert_equals "2" "$?" "verify refuses merging results when goal became cancelled mid-check"
+  assert_equals "pending" "$(jq -r '.criteria[0].status' "$home/state/goals/mid-cancel.json")" "cancelled goal criteria remain untouched after mid-check cancel"
 
   # Multi-goal commands enforce per-goal live-owner PID check when state/.lock is absent.
   local home_own
@@ -1082,6 +1114,23 @@ test_final_iteration_stagnation_verify_and_combined_cost() {
   v3=$(run_goal "$home_iter" next-continuation --json)
   assert_equals "false" "$(printf '%s' "$v3" | jq -r '.should_continue')" "post-final-iteration next-continuation stops"
   assert_equals "budget-limited" "$(run_goal "$home_iter" status final-iter --json | jq -r '.goal.status')" "post-final-iteration transitions to budget-limited"
+
+  # Resuming an iteration-exhausted budget-limited goal without raising --max-iterations stays budget-limited.
+  local res_blocked res_raised v4
+  res_blocked=$(run_goal "$home_iter" resume final-iter --json)
+  assert_equals "0" "$?" "resume on iteration-exhausted goal exits 0"
+  assert_equals "budget-limited" "$(printf '%s' "$res_blocked" | jq -r '.reconciled.status')" "resume without raising --max-iterations keeps goal budget-limited"
+  assert_equals "false" "$(printf '%s' "$res_blocked" | jq -r '.reconciled.actionable')" "iteration-exhausted resumed goal stays non-actionable"
+  assert_equals "null" "$(printf '%s' "$res_blocked" | jq -r '.goal.counters.active_since')" "iteration-exhausted resumed goal keeps active_since frozen"
+  run_goal "$home_iter" claim-dispatch final-iter step-over --task t-over >/dev/null 2>&1
+  assert_equals "2" "$?" "claim-dispatch stays refused after resume without raising --max-iterations"
+
+  # Raising --max-iterations and resuming reactivates the goal and permits iteration 3.
+  run_goal "$home_iter" edit final-iter --max-iterations 3 >/dev/null
+  res_raised=$(run_goal "$home_iter" resume final-iter --json)
+  assert_equals "active" "$(printf '%s' "$res_raised" | jq -r '.reconciled.status')" "resume after raising --max-iterations reactivates goal"
+  v4=$(run_goal "$home_iter" next-continuation --record-step --json)
+  assert_equals "true" "$(printf '%s' "$v4" | jq -r '.should_continue')" "iteration 3 starts after raising --max-iterations"
 
   # Repeated failing verify / record-criterion / no-op link-task must not defeat stagnation limit.
   home_stag=$(make_home "home-stag-verify")

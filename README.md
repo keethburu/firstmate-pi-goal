@@ -86,12 +86,7 @@ bin/fm-goal.sh reconcile release-v2 --claim --json
 bin/fm-goal.sh complete release-v2 --summary "Parser and formatter verified" --json
 ```
 
-Key exit codes:
-- `0`: success
-- `1`: runtime or verification failure
-- `2`: invalid usage, missing goal, or `complete` refused because criteria are not all `passed` with non-empty evidence
-- `3`: duplicate dispatch refused (step or task already claimed, in-flight, or done)
-- `4`: competing ownership refused (another live session holds `state/.lock` or goal ownership)
+Run `bin/fm-goal.sh --help` for the full subcommand reference and exit-code contract (notably exit `2` for invalid usage, disallowed state mutations, or unverified completion, exit `3` for duplicate dispatch, and exit `4` for competing ownership).
 
 ## Running-Worker Preservation Policy
 
@@ -116,6 +111,6 @@ It verifies both standalone execution and simulated FirstMate-home installation 
 ## Remaining Limits
 
 - **Pi-only scope:** Only Pi primary sessions load `.pi/extensions/fm-primary-goal.ts`; other harnesses are intentionally unsupported.
-- **Cost measurement scope:** `--max-cost` enforces only reliably measured USD values (Pi session assistant `usage.cost.total` deltas attributed while a goal is actively being coordinated, or `data/pipeline-spend.jsonl` records for linked task IDs). When neither source emits numeric USD cost, cost remains explicitly `unmeasured` (`null`).
+- **Cost measurement scope:** `--max-cost` enforces only reliably measured USD values (Pi session assistant `usage.cost.total` deltas attributed while a goal is actively being coordinated and `data/pipeline-spend.jsonl` records for linked task IDs, summed when both are present). When neither source emits numeric USD cost, cost remains explicitly `unmeasured` (`null`).
 - **One goal continuation per turn boundary:** When multiple independent goals are simultaneously `active` and actionable, `next-continuation` advances one goal per settled turn in deterministic sorted ID order so turns stay bounded and predictable.
 - **Read-only acceptance checks:** `bin/fm-goal.sh verify` runs declared criterion check commands locally with a bounded timeout (default `30s`); goal authors are responsible for keeping criterion check commands read-only.

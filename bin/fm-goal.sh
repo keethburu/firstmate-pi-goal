@@ -10,10 +10,10 @@
 # rather than duplicating task state.
 #
 # Usage:
-#   fm-goal.sh create <id> --title <text> --outcome <text> --criterion <spec>...
+#   fm-goal.sh create <id> [--title <text>] --outcome <text> --criterion <spec>...
 #       [--scope <text>] [--constraint <text>]... [--captain-input <text>]...
 #       [--task <task-spec>]... [--max-iterations N] [--max-duration SECS]
-#       [--stagnation-limit N] [--max-cost USD] [--session-id ID] [--json]
+#       [--stagnation-limit N] [--max-cost USD|none] [--session-id ID] [--json]
 #     Criterion spec: "<cid>|<description>" or "<cid>|<description>|<readonly-check-cmd>"
 #     Task spec:      "<task-id>" or "<task-id>:<dep1,dep2>"
 #   fm-goal.sh status [<id>] [--reconcile] [--json]
@@ -43,8 +43,8 @@
 #
 # Exit codes:
 #   0  success
-#   1  runtime or verification failure
-#   2  invalid usage, missing goal, or completion refused (unverified criteria)
+#   1  runtime, storage, or lock failure
+#   2  invalid usage, missing goal/criterion, disallowed state mutation, or completion refused (unverified criteria)
 #   3  duplicate dispatch refused (step or task already claimed/live/done)
 #   4  competing ownership refused (another live session holds state/.lock or goal ownership)
 #
@@ -642,7 +642,7 @@ measure_pipeline_spend_for_tasks() {
 }
 
 # Reconcile one goal file in place (under caller-held lock if mutating).
-# Usage: reconcile_goal_locked <goal-file> <claim:0|1> <session-id> <mutate:0|1>
+# Usage: reconcile_goal_core <goal-file> <claim:0|1> <session-id> <mutate:0|1>
 # Prints reconciled JSON report to stdout.
 reconcile_goal_core() {
   local gfile=$1 do_claim=$2 session_id=$3 do_mutate=$4
